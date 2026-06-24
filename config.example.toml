@@ -1,0 +1,41 @@
+# 5etools-mgr configuration.
+# Copy to one of (first match wins):
+#   $FETOOLS_MGR_CONFIG, ./config.toml, ~/.config/5etools-mgr/config.toml, /etc/5etools-mgr/config.toml
+# Every key is optional; unset keys fall back to the built-in defaults shown here.
+
+[site]
+dir        = "/var/www/5etools-src"
+src_repo   = "https://github.com/5etools-mirror-3/5etools-src.git"
+src_branch = "main"
+img_repo   = "https://github.com/5etools-mirror-3/5etools-img.git"
+img_branch = "main"
+www_user   = "www-data"
+
+[homebrew]
+repo        = "https://github.com/TheGiddyLimit/homebrew.git"
+repo_branch = "master"
+repo_dir    = "/var/www/5etools-hb/homebrew"        # served + read by the manager
+img_repo    = "https://github.com/TheGiddyLimit/homebrew-img.git"
+img_branch  = "main"
+img_dir     = "/var/www/5etools-hb/homebrew-img"     # served
+
+[images]
+# mirror = clone both image repos locally and rewrite brew URLs to local paths (fully offline)
+# proxy  = reverse-proxy raw.githubusercontent.com and rewrite only the host (no local mirror)
+mode        = "mirror"
+serve_main  = "/hb/"          # nginx alias -> homebrew.repo_dir  (serves _img/...)
+serve_img   = "/hb-img/"      # nginx alias -> homebrew.img_dir
+serve_gh    = "/gh/"          # nginx reverse-proxy -> https://raw.githubusercontent.com/
+manage_nginx  = true
+nginx_site    = "/etc/nginx/sites-available/5etools"
+nginx_snippet = "/etc/nginx/snippets/5etools-mgr.conf"
+
+[build]
+seo            = true
+node_setup_url = "https://deb.nodesource.com/setup_24.x"
+node_min_major = 24
+# node_max_mb  = 1536   # cap V8 heap for build steps on low-RAM hosts (omit = node default)
+
+[state]
+# sqlite state DB; empty -> $XDG_DATA_HOME/5etools-mgr/state.db (~/.local/share/...)
+db = ""

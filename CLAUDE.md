@@ -1,0 +1,214 @@
+# CLAUDE.md
+
+Guidance for working on **5etools-mgr** — a self-host manager for a [5etools](https://5e.tools)
+instance. Read this before editing; it explains every subsystem, the runtime environment, and the
+non-obvious constraints that shaped the design.
+
+## What this project is
+
+A **single executable file**, `5etools-mgr`, that automates running a self-hosted 5etools server:
+
+1. **Updating the site** — pulling the two upstream repos (`5etools-src` + its `img` submodule-clone),
+   rebuilding the **service worker** so clients don't get pinned to a stale cache, regenerating SEO
+   pages, and fixing file ownership.
+2. **Managing homebrew** — discovering, installing, and uninstalling community content from
+   `TheGiddyLimit/homebrew`, including **transitive dependency resolution** and **local image
+   hosting** (so a restricted-network audience isn't reaching out to GitHub for every image).
+
+There is no application server — 5etools is a static site served by nginx. This tool manipulates the
+files on disk and the web-server config; it does not run as a daemon.
+
+## Repository layout
+
+```
+src/5etools_mgr.py     # canonical source — EDIT HERE (no shebang/PEP723; has # build-meta: lines)
+build.py               # emits dist/5etools-mgr (prepends shebang + PEP723 header from build-meta)
+dist/5etools-mgr       # GENERATED + committed runnable single-file CLI (do not hand-edit)
+Makefile               # `make build` / `make check`
+config.example.toml    # documented default config; copy to config.toml (gitignored)
+README.md / CLAUDE.md  # docs
+LICENSE                # MIT
+.gitignore             # ignores config.toml, *.db, venvs
+```
+
+**Build workflow:** edit `src/5etools_mgr.py`, run `make build` (or `python3 build.py`), commit both
+the source and the regenerated `dist/5etools-mgr`. `make check` (CI gate) py-compiles the source and
+verifies `dist/` is in sync. The PEP 723 header (Python version + deps) comes from the
+`# build-meta:` lines at the top of the source — change deps there, not in a generated file.
+
+`config.toml` and `*.db` are intentionally **gitignored** — config is host-specific and the SQLite DB
+is runtime state.
+
+## Runtime stack & why
+
+- **Python ≥ 3.11**, run via **`uv`** as a [PEP 723](https://peps.python.org/pep-0723/) single-file
+  script. The shebang is `#!/usr/bin/env -S uv run --script`; the inline `# /// script` block declares
+  `requires-python` and the one third-party dependency, **InquirerPy** (the fuzzy TUI). `uv` provisions
+  an ephemeral venv on first run — no system site-packages pollution, no `requirements.txt`.
+- **SQLite** (stdlib `sqlite3`) holds all state. No ORM.
+- Everything else is **stdlib** (`argparse`, `subprocess`, `pathlib`, `hashlib`, `re`, `tomllib`).
+- The script also runs under plain `python3` for everything except the interactive picker (which needs
+  InquirerPy) — useful for quick `config`/`status`/`--help` checks.
+
+When editing: keep the dependency list minimal. If you add a dependency, add it to the `# /// script`
+block, not a separate file.
+
+## Target environment & constraints
+
+This manager is designed to run on a server that may be **network-restricted** (only a curated set of
+domains reachable, often via a mirror) and where the deploying user is **root** while nginx serves as a
+lower-privileged user. The code makes the following assumptions — keep them in mind when editing:
+
+- **Restricted egress.** Only assume reachability of the hosts the tool actually uses: the git forges
+  (`github.com`), the npm registry, pypi, `nodejs.org` / NodeSource, and `raw.githubusercontent.com` /
+  `codeload.github.com`. In particular **do not depend on `astral.sh`** — `uv` may have to be installed
+  via `pipx`/`pip` from pypi rather than its official installer. Don't add dependencies on new external
+  domains without flagging it.
+- **Privilege split.** The tool runs as **root**; nginx workers run as a service user (`www_user`,
+  default `www-data`). A root-only home (mode `700`) is **not readable** by that user, so anything nginx
+  must serve (the site, mirrored images) has to live under a world-traversable path like `/var/www`.
+  Keep served data out of root-only directories.
+- **Git "dubious ownership".** Repos owned by `www_user` but operated on as root make git refuse to run.
+  **Every git call must go through the `git()` helper** (which adds `-c safe.directory='*'`). Don't call
+  git via `subprocess` directly.
+- **Node version.** Distro packages are often too old (Node 18 vs. required ≥ 24). `ensure_node()`
+  installs from NodeSource on Debian/Ubuntu.
+- **Large clones can drop mid-stream** on flaky/proxied links (`curl 92 ... CANCEL`, `early EOF`,
+  `fetch-pack: unexpected disconnect`). This is why `ensure_repo()` does **shallow `--depth 1`
+  single-branch** clones with `CLONE_GIT_OPTS` (HTTP/1.1, large `postBuffer`, low-speed timeouts) and
+  **retries** with cleanup between attempts. Do not switch back to full clones here.
+
+All host-specific values (paths, repo URLs, branches, the service user) come from config — never hardcode
+them in logic.
+
+## Configuration system
+
+`load_config()` deep-merges TOML over `DEFAULTS`. Search order (first existing file wins), unless
+`--config PATH` is given:
+
+1. `$FETOOLS_MGR_CONFIG`
+2. `./config.toml`
+3. `~/.config/5etools-mgr/config.toml`
+4. `/etc/5etools-mgr/config.toml`
+
+Every key has a built-in default (see `DEFAULTS`), so a missing config is fine. The SQLite DB path
+defaults to `$XDG_DATA_HOME/5etools-mgr/state.db` when `[state].db` is empty.
+
+Config sections: `[site]` (paths, repo URLs/branches, `www_user`), `[homebrew]` (repo URLs/dirs),
+`[images]` (`mode`, the three serve-paths, nginx wiring), `[build]` (SEO toggle, NodeSource URL, min
+Node major), `[state]` (DB path). `5etools-mgr config` prints the fully-resolved result.
+
+## SQLite schema (`state.db`)
+
+| Table | Purpose |
+|---|---|
+| `meta(key, value)` | scalar state: `repo_commit`, `synced_at`. |
+| `available(filename, category, src_path, names, abbrevs)` | every upstream brew; rebuilt on each sync by walking the clone, enriched from `_generated/index-meta.json`. `names`/`abbrevs` are JSON arrays. |
+| `sources(abbrev, src_path)` | source-abbreviation → brew path, loaded from `_generated/index-sources.json`. **Drives dependency resolution.** |
+| `installed(filename, category, src_path, sha256, repo_commit, installed_at, updated_at)` | the **single source of truth** for what's deployed. |
+
+The `installed` table — not the filesystem and not `homebrew/index.json` — is authoritative.
+`homebrew/index.json`'s `toImport` is regenerated *from disk* (`write_index()` lists `homebrew/*.json`),
+which stays consistent because installs/uninstalls update both the files and the table together.
+
+## How upstream 5etools / homebrew actually work (domain knowledge)
+
+These facts are baked into the code; changing them means re-checking upstream.
+
+- **Service worker is not committed.** `sw.js` is generated by `npm run build:sw:prod`. If you change
+  site files (including installing homebrew) without rebuilding it, browsers keep serving the old cached
+  version — the site "looks stuck". Hence the tool rebuilds `sw.js` after every update and every brew
+  change. `npm run build` already includes `build:sw:prod`.
+- **Homebrew folder loading is gated** by `IS_DEPLOYED` in `js/utils.js`. The committed (dev) value is
+  `undefined`, which *enables* the local `homebrew/` loader; the production ZIP sets it to a version
+  string, which disables it. `guard_is_deployed()` keeps it `undefined`.
+- **`homebrew/index.json`** has shape `{"readme": [...], "toImport": ["file.json", ...]}`. Brew JSON
+  files placed in `homebrew/` are untracked by the `src` repo, so they survive `git pull`; only
+  `index.json` is tracked (so `update` discards local changes to it before pulling, then regenerates).
+- **Brew dependencies**: a brew's `_meta.dependencies` maps an entity type → list of **source
+  abbreviations**, e.g. `{"spell": ["UltSpell", "XPHB"]}`. An abbreviation that appears in
+  `sources` is another homebrew (install it, recursively); one that doesn't is an *official* source
+  already shipped with the site (skip it). `collect_with_deps()` does the transitive walk with a
+  visited-set to avoid cycles.
+- **Brew images** are **hardcoded absolute URLs** to `raw.githubusercontent.com`, across two repos:
+  - `…/TheGiddyLimit/homebrew-img/main/img/<Source>/…` (the large dedicated image repo, ~6.4 GB)
+  - `…/TheGiddyLimit/homebrew/master/_img/<Source>/…` (the main repo's `_img`, part of ~5 GB)
+
+## Image hosting (`[images].mode`)
+
+Because image URLs point at GitHub, a restricted-network *visitor* can't load them. Two strategies:
+
+- **`mirror`** (default): clone both image repos locally and **rewrite the URLs** in each installed
+  brew JSON to local paths. `rewrite_images()` maps:
+  - `homebrew-img/<branch>/` → `serve_img` (`/hb-img/`)
+  - `homebrew/<branch>/_img/` → `serve_main` + `_img/` (`/hb/` aliases the homebrew repo root, so
+    `/hb/_img/...` resolves)
+  - any other `raw.githubusercontent.com/` → `serve_gh` (`/gh/`, a reverse-proxy) as a catch-all
+    (e.g. the `unearthed-arcana` repo).
+- **`proxy`**: mirror nothing; rewrite only the host to `/gh/` and let nginx reverse-proxy GitHub on
+  demand (with caching). Near-zero disk, but depends on the host's ongoing access to GitHub raw.
+
+`configure_nginx()` writes `nginx_snippet` (alias/proxy `location` blocks **plus** a cache-busting
+`location = /sw.js`) and `include`s it into the TLS server block of `nginx_site`, backing up the
+original and validating with `nginx -t` (auto-reverting on failure) before `systemctl reload nginx`.
+
+> Disk note: a full mirror of both image repos is ~12 GB. Git keeps both a packed copy and a working
+> tree, so naive cloning roughly doubles that — size the host accordingly, or use `proxy` mode.
+
+## Command reference (code map)
+
+All commands take resolved `cfg` + an open `con`. Dispatch is in `main()`.
+
+- `install` → `cmd_install`: `ensure_node` → `ensure_repo` (site src + img) → `brew_sync` →
+  `guard_is_deployed` → migrate pre-existing brews into `installed` → `write_index` → `build_site` →
+  `configure_nginx` → `fix_perms` → symlink `/usr/local/bin/5etools-mgr`. Idempotent.
+- `update [--no-seo]` → `cmd_update`: `brew_sync` → discard `homebrew/index.json` + `git pull` site &
+  img (**fatal** on failure) → `guard_is_deployed` → re-copy every installed brew from the freshly
+  pulled repo (upgrade) → `write_index` → `build_site` → `fix_perms`.
+- `brew` (no subcommand) / `brew list` → `interactive_manage`: `brew_sync`, then an
+  `InquirerPy.fuzzy(multiselect=True)` picker. Installed brews are sorted to the top and pre-checked;
+  the checked set after Enter is the **desired** state. Diff vs. `installed`: checked−installed = install,
+  installed−checked = uninstall. Confirm → apply → one `rebuild_sw`.
+- `brew list --plain [--installed] [filter]` → text list (scriptable / no-TTY).
+- `brew sync` → `brew_sync` (clone-if-missing, pull, reindex).
+- `brew search <term>` / `brew info <query>` → read-only queries over `available`.
+- `brew install <q...> [--no-deps] [--no-sw]` → `resolve` each query → `do_install`
+  (+`collect_with_deps`) → `write_index` → `fix_perms` → `rebuild_sw`.
+- `brew uninstall <q...> [--force] [--no-sw]` → `do_uninstall` refuses to remove a brew still required
+  by another installed brew unless `--force`.
+- `rebuild-sw`, `status`, `config` → as named.
+
+## Key helpers / invariants
+
+- `git(args, ...)` — always prepends `-c safe.directory='*'`. Never call `subprocess` git directly.
+- `pull(dest, fatal=)` — `git pull --ff-only`; non-fatal in `brew_sync` (use existing checkout on
+  failure), fatal in `update` (a broken site pull must stop).
+- `run(cmd, ...)` — thin `subprocess.run` wrapper; raises `CalledProcessError` (caught in `main`).
+- `fix_perms()` / `configure_nginx()` / `ensure_node()` — **no-op or warn when not root** (so the tool
+  is safe to run unprivileged for read-only commands).
+- `rebuild_sw()` asserts `sw.js` exists afterward and dies if not — never silently ship a missing SW.
+- `con_cfg` is a module global set in `main()` so deep helpers (`collect_with_deps`) can read homebrew
+  paths. (Minor wart — prefer threading `cfg` through if you refactor.)
+
+## Testing
+
+There is no committed test suite; the development loop is a **sandbox script** (see git history /
+session notes) that builds a throwaway fake site + fake homebrew git repos + a stub `npm` on `PATH`,
+points a temp `config.toml` at them, and exercises sync/list/install (with deps)/uninstall/status. When
+changing install/uninstall/dependency/rewrite logic, re-run that sandbox before deploying. Things worth
+asserting: dependency pull-in, official-source skip, both image-URL rewrites, dependency-protected
+uninstall, `index.json` contents, `sw.js` regeneration, and `IS_DEPLOYED` patching.
+
+Quick checks that need no host: `python3 5etools-mgr --help`, `python3 -m py_compile 5etools-mgr`,
+`5etools-mgr config`.
+
+## Conventions
+
+- Keep the program **one source module** (`src/5etools_mgr.py`) that builds to **one runnable file**.
+  The whole point is portability via `uv`. Don't split into a package or add a separate deps file.
+- Keep it **config-driven** — no hardcoded host paths in logic; add a key to `DEFAULTS` +
+  `config.example.toml` instead.
+- Prefer **idempotent** operations (clone-if-missing, upsert, regenerate-from-truth) so commands are
+  safe to re-run.
+- User-facing output goes through `info`/`ok`/`warn`/`die` (which colorize only on a TTY). Don't
+  `print()` raw status.

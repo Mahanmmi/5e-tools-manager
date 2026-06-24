@@ -1,0 +1,10 @@
+# local config + state
+config.toml
+*.db
+*.sqlite
+state/
+
+# python / uv
+__pycache__/
+.venv/
+*.pyc
