@@ -15,15 +15,17 @@
 #
 # First run:
 #     cp config.example.toml config.toml    # optional; built-in defaults already work for Docker
-#     docker compose up -d --build
+#     docker compose up -d                  # pulls the published image, starts nginx
 #     docker compose exec 5etools 5etools-mgr install
 
 services:
   5etools:
-    image: 5e-tools-manager
-    build:
-      context: .
-      dockerfile: Dockerfile
+    # Multi-arch image published to GHCR on each release (.github/workflows/release.yml).
+    # To build from source instead, uncomment `build:` below and run `docker compose up -d --build`.
+    image: ghcr.io/mahanmmi/5e-tools-manager:latest
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
     container_name: 5etools
     restart: unless-stopped
 

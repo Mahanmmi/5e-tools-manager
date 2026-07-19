@@ -51,21 +51,17 @@ in the foreground and you drive the manager against it with `docker compose exec
 
 ```bash
 cp config.example.toml config.toml            # optional; defaults already work for Docker
-docker compose up -d --build                   # builds the image, starts nginx (serves nothing yet)
+docker compose up -d                          # pulls the published image, starts nginx (serves nothing yet)
 docker compose exec 5etools 5etools-mgr install   # clones repos, builds the site, wires nginx
 ```
 
-> **Prebuilt image:** each release publishes a multi-arch image to GHCR, so you can pull
-> instead of building. Set `image:` in `docker-compose.yml` (and drop the `build:` block):
+> The compose pulls the multi-arch image published to GHCR on each release
+> (`ghcr.io/mahanmmi/5e-tools-manager:latest`). To **build from source** instead — e.g. to
+> test unreleased changes — uncomment the `build:` block in `docker-compose.yml` and run
+> `docker compose up -d --build`.
 >
-> ```bash
-> docker pull ghcr.io/mahanmmi/5e-tools-manager:latest
-> # docker-compose.yml →  image: ghcr.io/mahanmmi/5e-tools-manager:latest
-> docker compose up -d
-> ```
->
-> (On first push, GHCR creates the package linked to this repo; flip its visibility to
-> **public** under your account's Packages if you want others to pull without auth.)
+> (On first release push, GHCR creates the package linked to this repo; flip its visibility
+> to **public** under your account's Packages if you want others to pull without auth.)
 
 Then browse to **http://localhost:8080**. Manage it like the bare-metal install, just prefixed
 with `docker compose exec 5etools`:
