@@ -1,0 +1,35 @@
+#!/bin/sh
+# Minimal systemctl shim for the 5etools-mgr container.
+#
+# The image has no systemd (nginx runs as PID 1), so the real /usr/bin/systemctl is useless.
+# This file is installed at /usr/local/bin/systemctl (ahead of /usr/bin on PATH) and translates
+# the subset of calls the manager makes — `systemctl reload nginx` in configure_nginx() — into
+# an nginx signal against the running master. configure_nginx() already ran `nginx -t` first,
+# so the config is known-valid by the time we reload. The manager invokes this with check=False,
+# so a non-zero exit (e.g. nginx not yet running) never crashes a command.
+cmd="${1:-}"
+unit="${2:-}"
+
+case "$cmd" in
+    reload|restart)
+        case "$unit" in
+            nginx|nginx.service)
+                exec nginx -s reload
+                ;;
+        esac
+        ;;
+    is-active|status)
+        case "$unit" in
+            nginx|nginx.service)
+                if [ -f /run/nginx.pid ] && nginx -t >/dev/null 2>&1; then
+                    echo active; exit 0
+                fi
+                echo inactive; exit 3
+                ;;
+        esac
+        ;;
+esac
+
+# Unknown service/verb: no-op so the manager never fails on a missing systemd.
+echo "systemctl shim: ignoring: $*" >&2
+exit 0

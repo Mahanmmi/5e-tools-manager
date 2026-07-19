@@ -42,6 +42,77 @@ self-contained: only Python ≥ 3.11 is needed at runtime.)
 6. configures nginx to serve homebrew images + cache-bust `sw.js`,
 7. symlinks `/usr/local/bin/5etools-mgr`, and resets ownership to `www_user`.
 
+## Docker
+
+Run the whole stack — manager **and** nginx — in a container, so it works on Windows (Docker
+Desktop) or any Linux/macOS host without installing Python, Node, git, or nginx locally. The
+image is `ubuntu:26.04` + nginx + git + Node 24 + the manager zipapp; the container runs nginx
+in the foreground and you drive the manager against it with `docker compose exec`.
+
+```bash
+cp config.example.toml config.toml            # optional; defaults already work for Docker
+docker compose up -d --build                   # builds the image, starts nginx (serves nothing yet)
+docker compose exec 5etools 5etools-mgr install   # clones repos, builds the site, wires nginx
+```
+
+> **Prebuilt image:** each release publishes a multi-arch image to GHCR, so you can pull
+> instead of building. Set `image:` in `docker-compose.yml` (and drop the `build:` block):
+>
+> ```bash
+> docker pull ghcr.io/mahanmmi/5e-tools-manager:latest
+> # docker-compose.yml →  image: ghcr.io/mahanmmi/5e-tools-manager:latest
+> docker compose up -d
+> ```
+>
+> (On first push, GHCR creates the package linked to this repo; flip its visibility to
+> **public** under your account's Packages if you want others to pull without auth.)
+
+Then browse to **http://localhost:8080**. Manage it like the bare-metal install, just prefixed
+with `docker compose exec 5etools`:
+
+```bash
+docker compose exec 5etools 5etools-mgr status
+docker compose exec 5etools 5etools-mgr brew              # interactive picker (needs a TTY → exec -it)
+docker compose exec 5etools 5etools-mgr update
+```
+
+> Always use `exec` (against the running container), never `docker compose run`, for manager
+> commands — the entrypoint owns nginx, and `install`/`wire`/`brew` rely on reloading that live
+> nginx master.
+
+### Mounts (nothing is re-cloned on recreate)
+
+`docker-compose.yml` keeps state out of the container layer:
+
+| Mount | Type | Holds |
+|---|---|---|
+| `5etools-src` → `/var/www/5etools-src` | named volume | site + `img` submodule + `node_modules` + installed brews |
+| `5etools-hb` → `/var/www/5etools-hb` | named volume | homebrew source + image-mirror repos |
+| `5etools-state` → `/var/lib/5etools-mgr` | named volume | SQLite state DB |
+| `./config.toml` → `/etc/5etools-mgr/config.toml` | bind mount (ro) | your config (host-editable) |
+
+Repos use **named volumes** rather than bind mounts because the image mirror alone is ~12 GB
+and named volumes are dramatically faster across the Docker Desktop / WSL2 filesystem boundary.
+To inspect or back them up on the host, swap each for a bind mount (e.g.
+`./data/5etools-src:/var/www/5etools-src`) — see the comments in `docker-compose.yml`.
+
+### TLS
+
+The shipped nginx site is HTTP-only (`:80` → host `:8080`). For HTTPS, mount your own site file
+and certificates over the in-image paths, then reload:
+
+```yaml
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx/5etools.site:/etc/nginx/sites-available/5etools:ro
+      - ./certs:/certs:ro
+```
+
+```bash
+docker compose exec 5etools 5etools-mgr wire     # rewrite the snippet + reload nginx
+```
+
 ## Commands
 
 | Command | What it does |
@@ -94,6 +165,9 @@ src/_5etools_mgr/   # canonical source package — one module per concern (edit 
 pyproject.toml      # package metadata + runtime dep (InquirerPy) + entry point
 build.py            # bundles dist/5etools-mgr via shiv (package + deps into one zipapp)
 dist/5etools-mgr    # generated, gitignored (NOT committed) — built by make build / GitHub Actions
+Dockerfile          # multi-stage: builder (shiv) + runtime (ubuntu:26.04 + nginx + node)
+docker-compose.yml  # service + named volumes (repos/state) + config bind-mount
+docker/             # entrypoint.sh, systemctl-shim, nginx/5etools.site
 ```
 
 ```bash

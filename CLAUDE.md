@@ -48,6 +48,41 @@ Python ≥ 3.11.
 `config.toml` and `*.db` are intentionally **gitignored** — config is host-specific and the SQLite DB
 is runtime state.
 
+## Docker (`Dockerfile`, `docker-compose.yml`, `docker/`)
+
+The whole stack — manager **and** nginx — also runs in a container (so it works on Windows / Docker
+Desktop). It reuses the project **unchanged** (no Python edits); all Docker-specific accommodation
+lives in `docker/`:
+
+- **Multi-stage `Dockerfile`** on `ubuntu:26.04`. The `builder` stage runs `build.py` (shiv) to
+  produce `dist/5etools-mgr`; the runtime stage copies only that zipapp (it bundles InquirerPy, so
+  runtime needs just `python3`) plus `nginx`, `git`, and **Node 24** (pre-installed via NodeSource
+  so `ensure_node()` is a no-op at runtime — no network needed). The artifact is placed at
+  `/opt/5etools-mgr/bin/5etools-mgr`, **not** `/usr/local/bin`, so `symlink_cli()` can safely create
+  the `/usr/local/bin/5etools-mgr` symlink on `install` instead of replacing the artifact with a
+  self-referential symlink.
+- **No systemd.** The container's PID 1 is nginx (`daemon off;`, via `docker/entrypoint.sh`). The
+  manager's `systemctl reload nginx` call (in `configure_nginx`) is intercepted by
+  `docker/systemctl-shim`, installed at `/usr/local/bin/systemctl` (ahead of `/usr/bin` on PATH),
+  which forwards it to `nginx -s reload` against the running master. This is the single reason the
+  existing `systemctl` call works unmodified in a container.
+- **Shipped nginx site** (`docker/nginx/5etools.site`) is HTTP-only, serves from
+  `/var/www/5etools-src`, and already `include`s `/etc/nginx/snippets/5etools-mgr.conf`. Because
+  the include is pre-baked, `configure_nginx()` sees `"nginx include already present"` and only
+  rewrites the snippet + reloads — it never edits the site file. A placeholder snippet is shipped
+  so nginx starts (serving a 404) before `install` has run.
+- **Mounts** (`docker-compose.yml`): named volumes for `5etools-src` (`/var/www/5etools-src`),
+  `5etools-hb` (`/var/www/5etools-hb`), and `5etools-state` (`/var/lib/5etools-mgr`) so repos +
+  state survive recreate and are **not re-cloned**; a read-only bind-mount lands host
+  `config.toml` at `/etc/5etools-mgr/config.toml`. `ENV XDG_DATA_HOME=/var/lib` makes the default
+  SQLite DB land at `/var/lib/5etools-mgr/state.db` (the persisted volume) even with no mounted
+  config. Named volumes are preferred over bind mounts for the multi-GB repos (WSL2 boundary cost).
+
+**Driving it:** the manager is run via `docker compose exec 5etools 5etools-mgr <cmd>`, never
+`docker compose run` — the entrypoint owns nginx, and `install`/`wire`/`brew` depend on reloading
+that live master. The `.dockerignore` keeps the build context to `pyproject.toml` + `build.py` +
+`src/` + `docker/` (the runtime stage `COPY`s from `docker/`).
+
 ## Runtime stack & why
 
 - **Python ≥ 3.11**, shipped as a single self-executing **shiv** zipapp. `build.py` runs
