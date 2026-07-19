@@ -1,0 +1,29 @@
+# 5etools-mgr default nginx server block (HTTP).
+#
+# Serves the built site from /var/www/5etools-src and includes the snippet the manager writes
+# (homebrew image aliases + /sw.js cache headers + /gh/ reverse proxy). Because the include is
+# already present, configure_nginx() only rewrites the snippet and reloads — it never has to
+# edit this file. For HTTPS, mount your own site file (+ certs) over these paths, or add a TLS
+# server block — see README → Docker → TLS.
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    root /var/www/5etools-src;
+    index index.html;
+
+    # 5etools ships large JSON data dumps + JS; compress them.
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+    # Manager-written: /sw.js cache-busting + homebrew image aliases + /gh/ proxy.
+    include /etc/nginx/snippets/5etools-mgr.conf;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}

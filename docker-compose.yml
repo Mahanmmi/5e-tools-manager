@@ -1,0 +1,67 @@
+# 5etools-mgr — Docker Compose.
+#
+# The container runs nginx in the foreground and serves 5etools on port 80 (mapped to a
+# host port below). Drive the manager against the LIVE container — never `docker compose run`
+# for manager commands, because the entrypoint owns nginx:
+#
+#     docker compose up -d                                  # start nginx (serves nothing yet)
+#     docker compose exec 5etools 5etools-mgr install       # clone repos, build, wire nginx
+#     docker compose exec 5etools 5etools-mgr status
+#     docker compose exec 5etools 5etools-mgr brew          # interactive picker (needs a TTY)
+#
+# Repos + state live in named volumes (persist across recreates; fast on Docker Desktop /
+# WSL2 — important, since the image mirror alone is ~12 GB). Config is a bind-mount so you
+# can edit config.toml on the host.
+#
+# First run:
+#     cp config.example.toml config.toml    # optional; built-in defaults already work for Docker
+#     docker compose up -d --build
+#     docker compose exec 5etools 5etools-mgr install
+
+services:
+  5etools:
+    image: 5e-tools-manager
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: 5etools
+    restart: unless-stopped
+
+    # nginx listens on 80 in the container; map it to a host port. Browse to http://localhost:8080.
+    # (For HTTPS, see README → Docker → TLS.)
+    ports:
+      - "8080:80"
+
+    # The interactive `brew` picker needs a TTY.
+    tty: true
+    stdin_open: true
+
+    environment:
+      # Authoritative config path (the bind-mount below lands your config.toml here).
+      FETOOLS_MGR_CONFIG: /etc/5etools-mgr/config.toml
+      # Default SQLite DB -> /var/lib/5etools-mgr/state.db (the persisted state volume),
+      # so state survives recreate even if you don't mount a config.
+      XDG_DATA_HOME: /var/lib
+
+    volumes:
+      # --- config (host-editable) ---
+      # Copy config.example.toml -> config.toml to override any defaults. If config.toml is
+      # absent, Docker creates an empty entry here and the manager falls back to its built-in
+      # defaults — the site still installs and runs.
+      - ./config.toml:/etc/5etools-mgr/config.toml:ro
+
+      # --- repos + state (named volumes: persist across recreates, fast on Docker Desktop) ---
+      # To inspect or back these up on the host instead, swap each named volume for a bind
+      # mount, e.g.  - ./data/5etools-src:/var/www/5etools-src
+      - 5etools-src:/var/www/5etools-src     # site + img submodule + node_modules + installed brews
+      - 5etools-hb:/var/www/5etools-hb       # homebrew source + image-mirror repos
+      - 5etools-state:/var/lib/5etools-mgr   # SQLite state DB
+
+      # --- optional TLS: mount your own nginx site (+ certs), then `exec ... 5etools-mgr wire` ---
+      # - ./nginx/5etools.site:/etc/nginx/sites-available/5etools:ro
+      # - ./certs:/certs:ro
+
+volumes:
+  5etools-src:
+  5etools-hb:
+  5etools-state:

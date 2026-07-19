@@ -1,0 +1,29 @@
+# Keep the build context lean. The builder needs only: pyproject.toml, build.py, src/.
+# The runtime stage additionally COPYs files from docker/. Everything else is excluded.
+
+**/__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/
+*.egg
+.venv/
+
+# git / CI / editor
+.git/
+.github/
+.claude/
+
+# host-specific / runtime state — never bake into the image
+config.toml
+config.example.toml
+*.db
+*.sqlite
+state/
+
+# docs / non-build files
+README.md
+CLAUDE.md
+LICENSE
+Makefile
+docker-compose.yml
