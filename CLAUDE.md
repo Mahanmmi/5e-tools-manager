@@ -21,9 +21,10 @@ files on disk and the web-server config; it does not run as a daemon.
 ## Repository layout
 
 ```
-src/5etools_mgr.py     # canonical source — EDIT HERE (no shebang/PEP723; has # build-meta: lines)
-build.py               # emits dist/5etools-mgr (prepends shebang + PEP723 header from build-meta)
-dist/5etools-mgr       # GENERATED + committed runnable single-file CLI (do not hand-edit)
+src/_5etools_mgr/      # canonical source PACKAGE — EDIT HERE (one module per concern)
+pyproject.toml         # package metadata + runtime dep (InquirerPy) + entry point (_5etools_mgr.cli:main)
+build.py               # bundles dist/5etools-mgr via shiv (package + deps -> one self-executing zipapp)
+dist/5etools-mgr       # GENERATED, gitignored, NOT committed — produced by `make build` / CI releases
 Makefile               # `make build` / `make check`
 config.example.toml    # documented default config; copy to config.toml (gitignored)
 README.md / CLAUDE.md  # docs
@@ -31,27 +32,41 @@ LICENSE                # MIT
 .gitignore             # ignores config.toml, *.db, venvs
 ```
 
-**Build workflow:** edit `src/5etools_mgr.py`, run `make build` (or `python3 build.py`), commit both
-the source and the regenerated `dist/5etools-mgr`. `make check` (CI gate) py-compiles the source and
-verifies `dist/` is in sync. The PEP 723 header (Python version + deps) comes from the
-`# build-meta:` lines at the top of the source — change deps there, not in a generated file.
+**Build workflow:** edit modules under `src/_5etools_mgr/`, then `make build` (runs **shiv**: `pip
+install .` per `pyproject.toml`, packs the package + InquirerPy into `dist/5etools-mgr`). `dist/` is
+**gitignored and not committed** — it's a release artifact, not a source file. `make check` (CI gate)
+`compileall`s the package and smoke-tests it from source (`python3 -m _5etools_mgr --help`). Runtime
+deps (Python version, InquirerPy) live in `pyproject.toml`'s `[project]` table. The build host needs
+`shiv` (`pip install shiv` or `uv tool install shiv`); the server needs none of `uv`/`pip`/`pypi`.
+
+**Releases:** pushing a tag (e.g. `v0.2.0`) triggers `.github/workflows/release.yml`, which installs
+shiv, runs `make check` + `make build`, smoke-tests the artifact, and attaches `dist/5etools-mgr` to a
+GitHub Release (with auto-generated notes). Deploy by downloading that asset to the server and running
+`./5etools-mgr install`. The zipapp is pure-Python, so an Ubuntu x86_64 build runs on any Linux with
+Python ≥ 3.11.
 
 `config.toml` and `*.db` are intentionally **gitignored** — config is host-specific and the SQLite DB
 is runtime state.
 
 ## Runtime stack & why
 
-- **Python ≥ 3.11**, run via **`uv`** as a [PEP 723](https://peps.python.org/pep-0723/) single-file
-  script. The shebang is `#!/usr/bin/env -S uv run --script`; the inline `# /// script` block declares
-  `requires-python` and the one third-party dependency, **InquirerPy** (the fuzzy TUI). `uv` provisions
-  an ephemeral venv on first run — no system site-packages pollution, no `requirements.txt`.
+- **Python ≥ 3.11**, shipped as a single self-executing **shiv** zipapp. `build.py` runs
+  [`shiv`](https://github.com/linkedin/shiv) to `pip install .` the `src/_5etools_mgr/` package plus its
+  one runtime dependency **InquirerPy** (the fuzzy TUI) and pack them into `dist/5etools-mgr`. The
+  shebang is `#!/usr/bin/env python3`, so the artifact runs as `./5etools-mgr` with **no `uv`, `pip`,
+  venv, or `pypi` on the host** — only Python ≥ 3.11 (and `npm` when the manager builds the site).
+- **Why `_5etools_mgr` (leading underscore)?** Python identifiers can't start with a digit, so the
+  import package can't be named `5etools_mgr`. The distribution/CLI name stays `5etools-mgr`; the import
+  package is `_5etools_mgr` (the underscore is the standard escape for a digit-leading name).
 - **SQLite** (stdlib `sqlite3`) holds all state. No ORM.
 - Everything else is **stdlib** (`argparse`, `subprocess`, `pathlib`, `hashlib`, `re`, `tomllib`).
-- The script also runs under plain `python3` for everything except the interactive picker (which needs
-  InquirerPy) — useful for quick `config`/`status`/`--help` checks.
+- The package is also runnable from source (`PYTHONPATH=src python3 -m _5etools_mgr`) for quick
+  `config`/`status`/`--help` checks — InquirerPy is imported lazily so non-interactive commands work
+  even if it isn't installed.
 
-When editing: keep the dependency list minimal. If you add a dependency, add it to the `# /// script`
-block, not a separate file.
+When editing: keep the dependency list minimal. If you add a runtime dependency, add it to
+`pyproject.toml`'s `[project] dependencies` (and keep InquirerPy's import lazy in
+`commands.interactive_manage`).
 
 ## Target environment & constraints
 
@@ -59,11 +74,11 @@ This manager is designed to run on a server that may be **network-restricted** (
 domains reachable, often via a mirror) and where the deploying user is **root** while nginx serves as a
 lower-privileged user. The code makes the following assumptions — keep them in mind when editing:
 
-- **Restricted egress.** Only assume reachability of the hosts the tool actually uses: the git forges
-  (`github.com`), the npm registry, pypi, `nodejs.org` / NodeSource, and `raw.githubusercontent.com` /
-  `codeload.github.com`. In particular **do not depend on `astral.sh`** — `uv` may have to be installed
-  via `pipx`/`pip` from pypi rather than its official installer. Don't add dependencies on new external
-  domains without flagging it.
+- **Restricted egress.** The running artifact only reaches the git forges (`github.com`), the npm
+  registry, `nodejs.org` / NodeSource, and (in `proxy` image mode) `raw.githubusercontent.com` /
+  `codeload.github.com`. It no longer needs `uv`, `pypi`, or `astral.sh` at all — those are
+  **build-host only** (the build host needs `pypi` for `shiv` and InquirerPy). Don't add dependencies
+  on new external domains without flagging it.
 - **Privilege split.** The tool runs as **root**; nginx workers run as a service user (`www_user`,
   default `www-data`). A root-only home (mode `700`) is **not readable** by that user, so anything nginx
   must serve (the site, mirrored images) has to live under a world-traversable path like `/var/www`.
@@ -193,8 +208,8 @@ All commands take resolved `cfg` + an open `con`. Dispatch is in `main()`.
 - `fix_perms()` / `configure_nginx()` / `ensure_node()` — **no-op or warn when not root** (so the tool
   is safe to run unprivileged for read-only commands).
 - `rebuild_sw()` asserts `sw.js` exists afterward and dies if not — never silently ship a missing SW.
-- `con_cfg` is a module global set in `main()` so deep helpers (`collect_with_deps`) can read homebrew
-  paths. (Minor wart — prefer threading `cfg` through if you refactor.)
+- `collect_with_deps(con, start, cfg)` takes `cfg` explicitly (it needs homebrew paths). It used to read
+  a `con_cfg` module global; that was threaded through when the source was split into a package.
 
 ## Testing
 
@@ -205,13 +220,17 @@ changing install/uninstall/dependency/rewrite logic, re-run that sandbox before 
 asserting: dependency pull-in, official-source skip, both image-URL rewrites, dependency-protected
 uninstall, `index.json` contents, `sw.js` regeneration, and `IS_DEPLOYED` patching.
 
-Quick checks that need no host: `python3 5etools-mgr --help`, `python3 -m py_compile 5etools-mgr`,
-`5etools-mgr config`.
+Quick checks that need no host: `python3 -m compileall src/_5etools_mgr`,
+`PYTHONPATH=src python3 -m _5etools_mgr config`, and after `make build`, `./dist/5etools-mgr --help`
+and `./dist/5etools-mgr config`.
 
 ## Conventions
 
-- Keep the program **one source module** (`src/5etools_mgr.py`) that builds to **one runnable file**.
-  The whole point is portability via `uv`. Don't split into a package or add a separate deps file.
+- Build to **one runnable file**, but don't commit it. Sources are split into a small package
+  (`src/_5etools_mgr/`, one module per concern) for maintainability; `make build` bundles the whole
+  package — plus InquirerPy — into a single self-executing `dist/5etools-mgr` via shiv. `dist/` is
+  gitignored; releases are built by GitHub Actions on tags (see Build workflow). Runtime deps go in
+  `pyproject.toml`; `shiv` is a build-host-only tool.
 - Keep it **config-driven** — no hardcoded host paths in logic; add a key to `DEFAULTS` +
   `config.example.toml` instead.
 - Prefer **idempotent** operations (clone-if-missing, upsert, regenerate-from-truth) so commands are

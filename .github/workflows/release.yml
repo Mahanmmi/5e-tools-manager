@@ -1,0 +1,40 @@
+name: release
+
+# Build dist/5etools-mgr (a self-contained shiv zipapp) on tag push and attach it
+# to a GitHub Release. The artifact is pure-Python, so an Ubuntu x86_64 build runs
+# on any Linux host with Python >= 3.11.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # required to create the release and upload the asset
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install shiv
+        run: pip install shiv
+
+      - name: Check (compileall + source smoke)
+        run: make check
+
+      - name: Build zipapp
+        run: make build
+
+      - name: Smoke-test the artifact (no uv / no venv)
+        run: ./dist/5etools-mgr --help
+
+      - name: Create release with the zipapp attached
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/5etools-mgr
+          generate_release_notes: true

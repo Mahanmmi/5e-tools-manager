@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "5etools-mgr"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["InquirerPy>=0.3.4"]
+
+# Lets `pip install -e .` expose a `5etools-mgr` command in a dev venv. shiv bundles
+# the package directly via the entry point in build.py, so this table is optional for the
+# shipped artifact but convenient for development.
+[project.scripts]
+5etools-mgr = "_5etools_mgr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
