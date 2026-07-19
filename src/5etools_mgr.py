@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -511,12 +512,16 @@ def write_index(cfg, con) -> None:
 # --------------------------------------------------------------------------- #
 # Site build
 # --------------------------------------------------------------------------- #
-def npm(cfg, *args: str, node_max_mb: int | None = None) -> None:
+def _node_env(cfg, node_max_mb: int | None = None) -> dict:
     env = dict(os.environ)
     if node_max_mb:
         # cap V8 heap so memory-heavy generators degrade gracefully on small hosts
         env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "") + f" --max-old-space-size={node_max_mb}").strip()
-    run(["npm", *args], cwd=cfg["site"]["dir"], env=env)
+    return env
+
+
+def npm(cfg, *args: str, node_max_mb: int | None = None) -> None:
+    run(["npm", *args], cwd=cfg["site"]["dir"], env=_node_env(cfg, node_max_mb))
 
 
 def ensure_deps(cfg) -> None:
@@ -536,13 +541,29 @@ def rebuild_sw(cfg) -> None:
 
 
 def build_site(cfg, *, seo: bool) -> None:
-    info("building site (clean + gen + css + service worker)")
+    info("building site (gen + css + service worker)")
     ensure_deps(cfg)
-    npm(cfg, "run", "build", node_max_mb=cfg["build"].get("node_max_mb"))
+    maxmb = cfg["build"].get("node_max_mb")
+    # Upstream's `npm run build` is `clean-jsons && gen && build:css && build:sw:prod`. We run
+    # every step EXCEPT `clean-jsons`: it canonicalizes JSON the upstream maintainers commit
+    # themselves (our ./data is already canonical, and `gen` doesn't depend on it), and on our
+    # dropped-in homebrew it only re-formats files (pointless) and rewrites index.json's toImport
+    # — smart-quote -> ASCII — desyncing it from the unchanged on-disk filenames -> 404s. Parsing
+    # the script (rather than hardcoding steps) keeps us tracking upstream's build composition.
+    pkg = json.loads((Path(cfg["site"]["dir"]) / "package.json").read_text())
+    steps = [s.strip() for s in pkg["scripts"]["build"].split("&&")]
+    if not any("clean-jsons" in s for s in steps):
+        # upstream build no longer contains clean-jsons — nothing to skip, run it verbatim
+        npm(cfg, "run", "build", node_max_mb=maxmb)
+    else:
+        for step in steps:
+            if not step or "clean-jsons" in step:
+                continue
+            run(shlex.split(step), cwd=cfg["site"]["dir"], env=_node_env(cfg, maxmb))
     if seo:
         info("building SEO pages")
         try:
-            npm(cfg, "run", "build:seo", node_max_mb=cfg["build"].get("node_max_mb"))
+            npm(cfg, "run", "build:seo", node_max_mb=maxmb)
         except subprocess.CalledProcessError:
             # SEO is optional (search-engine indexing only) and is the most memory-hungry
             # step — never let it block a deploy on a small host.

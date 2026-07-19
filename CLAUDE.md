@@ -119,6 +119,12 @@ These facts are baked into the code; changing them means re-checking upstream.
   site files (including installing homebrew) without rebuilding it, browsers keep serving the old cached
   version — the site "looks stuck". Hence the tool rebuilds `sw.js` after every update and every brew
   change. `npm run build` already includes `build:sw:prod`.
+- **`clean-jsons` is intentionally skipped.** `build_site()` parses `scripts.build` from the site
+  `package.json` and runs every step *except* `clean-jsons` (falling back to a verbatim
+  `npm run build` if upstream ever drops it). `clean-jsons` re-canonicalizes JSON the upstream
+  maintainers commit themselves (our `data/` is already canonical, and `gen` doesn't depend on
+  it); on our dropped-in `homebrew/` it rewrites `index.json`'s `toImport` (smart-quote→ASCII),
+  desyncing it from the on-disk filenames → 404s (the Smuggler's Secrets bug). Don't re-add it.
 - **Homebrew folder loading is gated** by `IS_DEPLOYED` in `js/utils.js`. The committed (dev) value is
   `undefined`, which *enables* the local `homebrew/` loader; the production ZIP sets it to a version
   string, which disables it. `guard_is_deployed()` keeps it `undefined`.
