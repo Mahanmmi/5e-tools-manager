@@ -39,3 +39,29 @@ node_min_major = 24
 [state]
 # sqlite state DB; empty -> $XDG_DATA_HOME/5etools-mgr/state.db (~/.local/share/...)
 db = ""
+
+[repos]
+# How upstream repos are fetched on `install` (updates always use incremental `git pull`).
+# method = "tar+git"   # default: codeload tarball + blobless git clone (dir becomes a real git
+#                      # repo, so updates are incremental `git pull`). Faster than git for
+#                      # many-file repos. NOTE: the tarball isn't byte-resumable (codeload
+#                      # ignores HTTP Range) — dropped downloads restart, with robust retries +
+#                      # a complete-download cache. GitHub-only.
+# method = "git"       # legacy shallow `git clone --depth 1` + `git pull`. Use this for
+#                      # non-GitHub mirrors, or any repo that uses Git LFS (archive tarballs
+#                      # contain LFS pointers, not the real content). Both modes need `git`.
+method = "tar+git"
+
+[dashboard]
+# Web management dashboard (`5etools-mgr serve`): Flask API at /mgr-api, Vue SPA at /mgr-dash,
+# both proxied by nginx. Serves every CLI feature (install/update/brew/rebuild-sw/status/config)
+# with long ops streamed live over SSE.
+enabled                = true
+host                   = "127.0.0.1"   # loopback only; nginx proxies the two prefixes here
+port                   = 8000
+threads                = 8             # gunicorn threads (single worker process)
+auth_enabled           = true          # require login; set false ONLY for local/loopback
+# secret_key           = "..."         # Flask session key; auto-generated+persisted if empty
+session_lifetime_hours = 12
+public_url_prefix_api  = "/mgr-api"
+public_url_prefix_dash = "/mgr-dash"

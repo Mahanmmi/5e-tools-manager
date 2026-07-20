@@ -124,6 +124,27 @@ def nginx_snippet(cfg) -> str:
         "    expires 30d;",
         "}",
     ]
+    if cfg["dashboard"]["enabled"]:
+        d = cfg["dashboard"]
+        up = f"http://{d['host']}:{d['port']}"
+        api, dash = d["public_url_prefix_api"], d["public_url_prefix_dash"]
+        # proxy_pass with no trailing slash/URI keeps the prefix intact, so Flask's
+        # /mgr-api blueprint and /mgr-dash route match unchanged.
+        lines += [
+            "",
+            "# Dashboard: Flask API (/mgr-api) + Vue SPA (/mgr-dash) proxied to the",
+            "# manager's gunicorn server (5etools-mgr serve).",
+            f"location = {dash} {{ absolute_redirect off; return 302 {dash}/; }}",
+            (f"location {dash}/ {{ proxy_pass {up}; proxy_set_header Host $http_host;"
+             " proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
+             " proxy_set_header X-Forwarded-Proto $scheme; }}"),
+            (f"location {api}/ {{ proxy_pass {up}; proxy_set_header Host $http_host;"
+             " proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
+             " proxy_set_header X-Forwarded-Proto $scheme; proxy_http_version 1.1;"
+             " proxy_buffering off;"        # REQUIRED: stream SSE frames immediately
+             " proxy_read_timeout 3600s;"   # long-lived SSE + long-running jobs
+             " proxy_send_timeout 3600s; }}"),
+        ]
     return "\n".join(lines) + "\n"
 
 

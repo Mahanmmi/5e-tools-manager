@@ -20,6 +20,14 @@
 #   2. runtime  — ubuntu:26.04 + nginx + python3 + git + node>=24.
 
 ############################
+# 0. dashbuilder (build the Vue SPA -> static assets bundled into the zipapp)
+############################
+FROM node:24-slim AS dashbuilder
+WORKDIR /dash
+COPY dashboard/ .
+RUN npm ci && npm run build -- --outDir /out --emptyOutDir
+
+############################
 # 1. builder
 ############################
 FROM ubuntu:26.04 AS builder
@@ -28,12 +36,17 @@ ARG DEBIAN_FRONTEND=noninteractive
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-pip ca-certificates \
+ && apt-get install -y --no-install-recommends python3 python3-pip python3-setuptools python3-wheel ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 RUN python3 -m pip install --no-cache-dir shiv
+# Build the project wheel against the system setuptools (no PEP 517 build isolation), so
+# shiv's internal `pip install .` doesn't have to fetch build deps from PyPI mid-build.
+ENV PIP_NO_BUILD_ISOLATION=1
 
 WORKDIR /build
 COPY . .
+# Drop the SPA build into the package so shiv bundles it (pyproject package-data).
+COPY --from=dashbuilder /out/ /build/src/_5etools_mgr/web/static/
 # Produces /build/dist/5etools-mgr (the self-executing shiv zipapp).
 RUN python3 build.py
 
@@ -76,9 +89,10 @@ RUN chmod +x /opt/5etools-mgr/bin/5etools-mgr
 RUN rm -f /etc/nginx/sites-enabled/default
 COPY docker/nginx/5etools.site /etc/nginx/sites-available/5etools
 RUN ln -sf /etc/nginx/sites-available/5etools /etc/nginx/sites-enabled/5etools \
- && mkdir -p /etc/nginx/snippets \
- && printf '# placeholder — 5etools-mgr overwrites this on install/wire\n' \
-        > /etc/nginx/snippets/5etools-mgr.conf
+ && mkdir -p /etc/nginx/snippets
+# Placeholder snippet: ships with the dashboard proxy blocks so /mgr-api + /mgr-dash are
+# reachable on first boot (before `install` rewrites the full snippet).
+COPY docker/snippet-placeholder.conf /etc/nginx/snippets/5etools-mgr.conf
 
 # systemctl shim: the manager calls `systemctl reload nginx`, but there is no systemd as
 # PID 1 in this image. /usr/local/bin precedes /usr/bin on PATH, so this shadows the real

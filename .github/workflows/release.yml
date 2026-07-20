@@ -26,13 +26,17 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install shiv
-        run: pip install shiv
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
-      - name: Check (compileall + source smoke)
+      - name: Install shiv + project deps (so `make check` imports the web package)
+        run: pip install shiv -e .
+
+      - name: Check (compileall + source smoke + web import)
         run: make check
 
-      - name: Build zipapp
+      - name: Build zipapp (bundles the dashboard SPA)
         run: make build
 
       - name: Smoke-test the artifact (no uv / no venv)

@@ -6,7 +6,10 @@ build-backend = "setuptools.build_meta"
 name = "5etools-mgr"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["InquirerPy>=0.3.4"]
+# All pure-Python, bundled by shiv into the zipapp — no pip/pypi at runtime.
+# Flask+gunicorn power `5etools-mgr serve` (the dashboard API + SPA); itsdangerous signs
+# the session cookie (pinned explicitly though Flask pulls it transitively).
+dependencies = ["InquirerPy>=0.3.4", "Flask>=3.0", "gunicorn>=21.2", "itsdangerous>=2.1"]
 
 # Lets `pip install -e .` expose a `5etools-mgr` command in a dev venv. shiv bundles
 # the package directly via the entry point in build.py, so this table is optional for the
@@ -16,3 +19,10 @@ dependencies = ["InquirerPy>=0.3.4"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# Ship the built dashboard SPA (output of `make dash`, lands at
+# src/_5etools_mgr/web/static/) inside the zipapp so `5etools-mgr serve` can serve it via
+# importlib.resources with no external files. Built artifacts are gitignored; the glob
+# simply matches nothing until `make dash` has run.
+[tool.setuptools.package-data]
+"_5etools_mgr.web" = ["static/**/*"]

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import time
 from pathlib import Path
 
@@ -33,6 +35,12 @@ def db_connect(cfg: dict) -> sqlite3.Connection:
     dbp.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(dbp)
     con.row_factory = sqlite3.Row
+    # WAL + a busy timeout so the dashboard's reader threads (request handlers, SSE
+    # streams) never hit "database is locked" while a long install/update job writes.
+    # WAL persists in the DB header, so the single-process CLI benefits too; both pragmas
+    # are cheap no-ops once already set.
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=5000")
     con.executescript(
         """
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -43,6 +51,9 @@ def db_connect(cfg: dict) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS installed(
             filename TEXT PRIMARY KEY, category TEXT, src_path TEXT,
             sha256 TEXT, repo_commit TEXT, installed_at TEXT, updated_at TEXT);
+        CREATE TABLE IF NOT EXISTS jobs(
+            id TEXT PRIMARY KEY, kind TEXT, status TEXT, args TEXT,
+            result TEXT, error TEXT, started_at TEXT, ended_at TEXT);
         """
     )
     con.commit()
@@ -72,21 +83,97 @@ CLONE_GIT_OPTS = [
 ]
 
 
-def ensure_repo(url: str, dest: str, branch: str, *, depth: int | None = 1,
-                retries: int = 4) -> bool:
-    """Clone the repo if absent. Returns True if it was freshly cloned.
+# Written into `.git/` once a clone has fully completed (the atomic clone for git mode, or
+# clone+download+extract+reset for tar+git). Lets `_repo_state` distinguish a finished repo
+# from an interrupted one without a slow `git status`.
+_BOOTSTRAP_MARKER = "5etools-bootstrapped"
 
-    Uses a shallow single-branch clone by default (depth=1) — we only ever need the
-    current files, not history — and retries with HTTP/1.1 + large buffers because the
-    mirror occasionally drops large transfers mid-stream.
+
+def _has_partialclonefilter(d: Path) -> bool:
+    """True if `dest/.git/config` sets partialclonefilter (a tar+git/blobless clone, not a
+    plain shallow one)."""
+    cfg = d / ".git" / "config"
+    try:
+        return cfg.is_file() and "partialclonefilter" in cfg.read_text()
+    except Exception:
+        return False
+
+
+def _git_head_valid(d: Path) -> bool:
+    """True if `dest` has a `.git` with a resolvable HEAD — a usable (if possibly stale) clone
+    that tar+git can re-assemble from the cached tarball instead of re-cloning."""
+    if not (d / ".git").is_dir():
+        return False
+    r = git(["rev-parse", "--verify", "HEAD"], cwd=str(d), check=False, capture=True)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def _repo_state(d: Path) -> str:
+    """Classify a repo dir — kept cheap (no full `git status`):
+
+    - 'complete': real `.git`, valid HEAD, populated working tree, bootstrap finished — i.e.
+      pull-able. Reused as-is.
+    - 'partial':  interrupted clone/extract, a stale non-git dir, or a broken HEAD. Re-bootstrapped.
+    - 'missing':  nothing there yet. Cloned fresh.
+    """
+    if not d.exists() or not any(d.iterdir()):
+        return "missing"
+    if not (d / ".git").is_dir():
+        return "partial"            # files without .git — extracted-without-clone / stale
+    if not any(p for p in d.iterdir() if p.name != ".git"):
+        return "partial"            # .git but no working-tree files — interrupted before extract
+    if not _git_head_valid(d):
+        return "partial"            # .git + files but no valid HEAD — corrupt/incomplete clone
+    if (d / ".git" / _BOOTSTRAP_MARKER).is_file():
+        return "complete"           # a 5etools-mgr clone that finished
+    # No marker: either a pre-marker repo from an older version (complete) or a tar+git clone
+    # whose extract/reset was interrupted (partial). A tar+git clone has partialclonefilter
+    # set; a shallow/git clone is atomic, so .git+HEAD+files means it completed.
+    return "partial" if _has_partialclonefilter(d) else "complete"
+
+
+def ensure_repo(url: str, dest: str, branch: str, *, method: str = "tar+git",
+                depth: int | None = 1, retries: int = 4) -> bool:
+    """Ensure `dest` is a complete, pull-able git repo; (re)fetch it if missing or partial.
+
+    Returns True if it (re)fetched, False if it reused an existing complete repo. A repo is
+    *complete* when it has a `.git`, a valid HEAD, a populated working tree, and a finished
+    bootstrap (marked) — so an interrupted clone/extract, a stale non-git dir, or a broken
+    HEAD is detected and re-bootstrapped (reusing any complete cached tarball) rather than
+    silently reused or left broken. `method="tar+git"` (default) bootstraps via a codeload
+    tarball + a blobless git clone; `method="git"` does the legacy shallow clone.
     """
     d = Path(dest)
-    if (d / ".git").is_dir():
+    state = _repo_state(d)
+    if state == "complete":
         return False
-    if d.exists() and any(d.iterdir()):
-        warn(f"{dest} exists but is not a git repo; leaving as-is")
-        return False
+    if state == "partial":
+        if method == "tar+git" and _git_head_valid(d):
+            # The blobless .git is still good — don't wipe it. _tar_git_clone re-assembles from
+            # the cached tarball and `git pull`s to catch up (no re-clone, no re-download).
+            info(f"{dest}: partial install with a usable .git — finishing the assembly")
+        else:
+            warn(f"{dest}: partial repo (interrupted install?) — removing and re-bootstrapping")
+            shutil.rmtree(d, ignore_errors=True)
     d.parent.mkdir(parents=True, exist_ok=True)
+    if method == "git":
+        ok = _shallow_clone(url, dest, branch, depth, retries)
+    else:
+        ok = _tar_git_clone(url, dest, branch, retries)
+    if ok:
+        # Stamp last, so a clone interrupted anywhere before this line is treated as partial
+        # on the next run and re-bootstrapped.
+        try:
+            (Path(dest) / ".git" / _BOOTSTRAP_MARKER).write_text("ok")
+        except Exception:
+            pass
+    return ok
+
+
+def _shallow_clone(url: str, dest: str, branch: str, depth: int | None,
+                   retries: int) -> bool:
+    """Legacy path: shallow single-branch `git clone`, retried with cleanup (git's pack
+    protocol can't resume a partial clone, so each retry restarts it)."""
     args = ["clone", "--branch", branch, "--single-branch"]
     if depth:
         args += ["--depth", str(depth)]
@@ -97,8 +184,133 @@ def ensure_repo(url: str, dest: str, branch: str, *, depth: int | None = 1,
         if r.returncode == 0:
             return True
         warn(f"clone failed (rc={r.returncode}); cleaning up and retrying")
-        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(Path(dest), ignore_errors=True)
     die(f"could not clone {url} after {retries} attempts (network/mirror issue)")
+
+
+def _codeload_url(git_url: str, sha: str) -> str:
+    """`https://github.com/ORG/REPO.git` -> `https://codeload.github.com/ORG/REPO/tar.gz/<sha>`."""
+    m = re.match(r"https?://github\.com/(.+?)(?:\.git)?$", git_url)
+    if not m:
+        die(f"tar+git needs a github.com repo URL; got {git_url} "
+            f"(set [repos].method = \"git\" for non-GitHub mirrors or LFS repos)")
+    return f"https://codeload.github.com/{m.group(1)}/tar.gz/{sha}"
+
+
+def _download_tarball(url: str, sha: str, dest: str, retries: int) -> Path:
+    """Download the codeload tarball to a per-sha cache file, validating it's a real gzip tar.
+
+    codeload.github.com does NOT support HTTP Range (it ignores `Range:` and always streams
+    from byte 0), so byte-level resume (`curl -C -`) is impossible — a dropped transfer has
+    to restart from the beginning, same as `git clone`'s pack. Two things compensate:
+
+      1. A complete, valid cached tarball from a prior interrupted run is REUSED (so a re-run
+         after a download that already finished doesn't re-pull GBs).
+      2. Fresh attempts use `--retry` + `--retry-all-errors` (restart on any transient
+         failure) and `--speed-time`/`--speed-limit` (abort a stalled connection fast so it
+         retries instead of hanging on a flaky/proxied link).
+    """
+    tmp = Path(dest).parent / ".5etools-tarball-cache" / f"{sha}.tar.gz"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    if tmp.is_file() and tmp.stat().st_size > 0:
+        try:
+            with tarfile.open(tmp, "r:gz"):
+                info(f"reusing cached tarball for {sha[:7]}")
+                return tmp            # a complete download from a prior run — don't re-pull
+        except Exception:
+            tmp.unlink(missing_ok=True)   # stale/corrupt cache — re-download
+    for attempt in range(1, retries + 1):
+        info(f"downloading {url} (attempt {attempt}/{retries})")
+        r = run(["curl", "-fL", "--retry", "5", "--retry-all-errors", "--retry-delay", "3",
+                 "--speed-time", "30", "--speed-limit", "1000",  # <1KB/s for 30s -> abort+retry
+                 "-o", str(tmp), url], check=False)
+        if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+            try:
+                with tarfile.open(tmp, "r:gz"):  # validate before trusting
+                    return tmp
+            except Exception:
+                warn(f"downloaded tarball for {sha} is corrupt; re-downloading")
+                tmp.unlink(missing_ok=True)
+        warn(f"download failed (rc={r.returncode}); will retry")
+    die(f"could not download {url} after {retries} attempts")
+
+
+def _extract_tarball(tmp: Path, dest: Path) -> None:
+    """Extract file blobs into `dest`, stripping GitHub's top-level `ORG-REPO-<sha>/` prefix.
+    Files only (dirs created on demand; symlinks/devices skipped); skips `.git` (dest already
+    has one from the blobless clone) and any unsafe path."""
+    with tarfile.open(tmp, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members:
+            return
+        prefix = members[0].name.split("/", 1)[0]  # GitHub always wraps in one top dir
+        plen = len(prefix) + 1
+        for m in members:
+            if not m.isfile():
+                continue
+            rel = m.name[plen:]
+            if (not rel or rel.startswith("/") or ".." in rel.split("/")
+                    or rel == ".git" or rel.startswith(".git/")):
+                continue
+            out = dest / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with tf.extractfile(m) as fh:
+                out.write_bytes(fh.read())
+
+
+def _tar_git_clone(url: str, dest: str, branch: str, retries: int) -> bool:
+    """Bootstrap `dest` as a real git repo using a codeload tarball for the file payload.
+
+    Resumable: if `dest` already has a usable `.git` (a prior run finished the blobless clone
+    but not the assembly — or assembled an older commit), it is REUSED (no re-clone). The file
+    blobs come from the codeload tarball for HEAD (`_download_tarball` reuses a complete cached
+    download, so an interrupted run doesn't re-pull GBs), `git reset --mixed HEAD` binds the
+    index, and a reused older `.git` is caught up to the branch tip with `git pull --ff-only`
+    (incremental — never a full re-download; a no-op if already at HEAD).
+
+    Steps: blobless `git clone --filter=blob:none --no-checkout` (only if no usable .git) →
+    resolve HEAD → codeload tarball (cached) → extract → `reset --mixed` → `pull` (if reused).
+
+    GitHub-only (codeload); non-GitHub or Git-LFS repos must use `method="git"`.
+    """
+    d = Path(dest)
+    fresh = False
+    if _git_head_valid(d):
+        info(f"tar+git: reusing existing .git at {dest}; re-assembling")
+    else:
+        if d.exists():
+            shutil.rmtree(d, ignore_errors=True)
+        d.parent.mkdir(parents=True, exist_ok=True)
+        info(f"tar+git: blobless clone {url} -> {dest}")
+        r = run(["git", "-c", "safe.directory=*", *CLONE_GIT_OPTS, "clone", "--depth", "1",
+                 "--single-branch", "--no-checkout", "--filter", "blob:none", "--branch", branch,
+                 url, dest], check=False)
+        if r.returncode != 0:
+            shutil.rmtree(d, ignore_errors=True)
+            die(f"tar+git: blobless clone failed for {url} (rc={r.returncode}); "
+                f"set [repos].method = \"git\" for non-GitHub mirrors or LFS repos")
+        fresh = True
+    sha = git(["rev-parse", "HEAD"], cwd=dest, capture=True).stdout.strip()
+    if not sha:
+        shutil.rmtree(d, ignore_errors=True)
+        die(f"tar+git: could not resolve HEAD for {url}")
+    tmp = _download_tarball(_codeload_url(url, sha), sha, dest, retries)  # reuses a cached tarball
+    try:
+        _extract_tarball(tmp, d)
+    except Exception as e:
+        die(f"tar+git: corrupt tarball for {url}: {e}")
+    git(["reset", "--mixed", "HEAD"], cwd=dest, check=False)   # bind the index to the tree
+    if not fresh:
+        # Reused an older .git: the cached tarball assembled an older commit. Catch up to the
+        # branch tip incrementally (never a full re-download). No-op if already at HEAD.
+        pull(dest, fatal=False)
+    tmp.unlink(missing_ok=True)   # assembly complete — free the cache (a re-run re-downloads)
+    dirty = git(["status", "--porcelain"], cwd=dest, capture=True).stdout.strip()
+    if dirty:
+        # Shouldn't happen (tarball is archive/<HEAD> + ff pull); if it does, LFS pointers or a
+        # force-push are the usual suspects. Keep the tree; surface it.
+        warn(f"tar+git: {dest} tree differs from HEAD after assemble/pull — see `git status`")
+    return True
 
 
 def repo_head(dest: str) -> str:

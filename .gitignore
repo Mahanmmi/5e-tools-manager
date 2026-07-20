@@ -12,3 +12,8 @@ build/
 dist/
 *.egg-info/
 *.egg
+
+# built dashboard SPA (output of `make dash`); shipped inside the zipapp, not committed
+src/_5etools_mgr/web/static/
+dashboard/node_modules/
+dashboard/dist/

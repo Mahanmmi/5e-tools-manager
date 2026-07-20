@@ -5,11 +5,11 @@ import subprocess
 import sys
 
 from _5etools_mgr import __version__
-from _5etools_mgr.output import info
+from _5etools_mgr.output import info, err, DieError
 from _5etools_mgr.config import load_config
 from _5etools_mgr.runtime import db_connect
 from _5etools_mgr.commands import (cmd_install, cmd_update, cmd_brew, cmd_rebuild_sw,
-                                  cmd_wire, cmd_status, cmd_config)
+                                  cmd_wire, cmd_status, cmd_config, cmd_serve, cmd_dashboard)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,6 +41,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("wire", help="(re)apply nginx config + PATH symlink + ownership")
     sub.add_parser("status", help="show site/homebrew/state status")
     sub.add_parser("config", help="print resolved configuration")
+
+    srv = sub.add_parser("serve", help="run the web dashboard (Flask API + SPA) via gunicorn")
+    srv.add_argument("--host", help="bind host (default: 127.0.0.1)")
+    srv.add_argument("--port", type=int, help="bind port (default: 8000)")
+    srv.add_argument("--threads", type=int, help="gunicorn threads (default: 8)")
+
+    dsh = sub.add_parser("dashboard", help="dashboard admin (set login password)")
+    dsh_sub = dsh.add_subparsers(dest="dash_cmd")
+    dsh_sub.add_parser("passwd", help="set/change the dashboard login password")
     return p
 
 
@@ -51,31 +60,40 @@ def main(argv: list[str] | None = None) -> int:
         argv = sys.argv[1:]
     p = build_parser()
     args = p.parse_args(argv)
-    cfg, used = load_config(args.config)
-    con = db_connect(cfg)
-
-    if args.cmd is None:
-        p.print_help()
-        return 0
-    if used:
-        info(f"config: {used}")
-
-    dispatch = {
-        "install": cmd_install,
-        "update": cmd_update,
-        "brew": cmd_brew,
-        "rebuild-sw": cmd_rebuild_sw,
-        "wire": cmd_wire,
-        "status": cmd_status,
-        "config": cmd_config,
-    }
-    # default brew subcommand
-    if args.cmd == "brew" and getattr(args, "brew_cmd", None) is None:
-        args.brew_cmd = None
+    # `die` raises DieError (config.py's load_config and the command handlers can all hit
+    # it), so the whole post-parse body is wrapped here. KeyboardInterrupt stays distinct.
     try:
+        cfg, used = load_config(args.config)
+        con = db_connect(cfg)
+
+        if args.cmd is None:
+            p.print_help()
+            return 0
+        if used:
+            info(f"config: {used}")
+
+        dispatch = {
+            "install": cmd_install,
+            "update": cmd_update,
+            "brew": cmd_brew,
+            "rebuild-sw": cmd_rebuild_sw,
+            "wire": cmd_wire,
+            "status": cmd_status,
+            "config": cmd_config,
+            "serve": cmd_serve,
+            "dashboard": cmd_dashboard,
+        }
+        # default brew subcommand
+        if args.cmd == "brew" and getattr(args, "brew_cmd", None) is None:
+            args.brew_cmd = None
         dispatch[args.cmd](cfg, con, args)
+    except DieError as e:
+        err(e.message)
+        return e.code
     except subprocess.CalledProcessError as e:
-        die(f"command failed ({e.returncode}): {' '.join(map(str, e.cmd))}")
+        # NOTE: do not call `die` here — a raise inside an except clause escapes this try.
+        err(f"command failed ({e.returncode}): {' '.join(map(str, e.cmd))}")
+        return 1
     except KeyboardInterrupt:
         print()
         return 130
