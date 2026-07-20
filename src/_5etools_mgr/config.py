@@ -53,6 +53,33 @@ DEFAULTS: dict = {
         # default resolved at runtime to XDG data dir if empty
         "db": "",
     },
+    "dashboard": {
+        # web management dashboard: Flask API at public_url_prefix_api (/mgr-api) and a
+        # Vue SPA at public_url_prefix_dash (/mgr-dash), run via `5etools-mgr serve`
+        # (gunicorn, single worker + threads) and proxied by nginx. See README → Dashboard.
+        "enabled": True,
+        "host": "127.0.0.1",          # loopback only; nginx proxies the two prefixes to it
+        "port": 8000,
+        "threads": 8,                 # gunicorn gthread threads (one worker process, -w 1)
+        "auth_enabled": True,         # require login; set false ONLY for local/loopback
+        "secret_key": "",             # Flask session signing key; auto-generated+persisted if empty
+        "session_lifetime_hours": 12,
+        "public_url_prefix_api": "/mgr-api",
+        "public_url_prefix_dash": "/mgr-dash",
+    },
+    "repos": {
+        # How upstream repos are fetched on `install`.
+        # "tar+git" (default): bootstrap with a codeload tarball + a blobless
+        #   `git clone --filter=blob:none` + `reset --mixed` (turns it into a real git repo so
+        #   `update` stays an incremental `git pull`). Faster than git for many-file repos
+        #   (blobless clone + tar extraction). NOTE: codeload doesn't support HTTP Range, so the
+        #   tarball isn't byte-resumable — a dropped download restarts (robust retries + a
+        #   complete-download cache compensate). GitHub-only.
+        # "git": legacy shallow `git clone --depth 1` + `git pull`. Use for non-GitHub mirrors
+        #   or repos that use Git LFS (archive tarballs contain LFS pointers, not content).
+        # Both modes still need `git` installed (tar+git uses it for the blobless clone + pulls).
+        "method": "tar+git",
+    },
 }
 
 CONFIG_SEARCH = [

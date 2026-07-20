@@ -7,6 +7,9 @@ from _5etools_mgr.output import info, warn, die
 from _5etools_mgr.runtime import meta_get, _sha256, _now
 from _5etools_mgr.brew import available_map, installed_set, collect_with_deps
 from _5etools_mgr.images import rewrite_images
+# system.py imports only output+runtime (not install), so this is cycle-free — and lets
+# apply_brew_changes (below) live with the rest of the brew file ops.
+from _5etools_mgr.system import fix_perms, rebuild_sw
 
 
 # --------------------------------------------------------------------------- #
@@ -108,3 +111,25 @@ def write_index(cfg, con) -> None:
         ]
     to_import = sorted(p.name for p in bd.glob("*.json") if p.name != "index.json")
     idx.write_text(json.dumps({"readme": readme, "toImport": to_import}, indent=2, ensure_ascii=False))
+
+
+def apply_brew_changes(cfg, con, *, to_install: list[str], to_uninstall: list[str],
+                       rebuild: bool = True) -> dict:
+    """Apply a desired brew-state diff and refresh the site.
+
+    Uninstalls removed brews (dependency-protected — see `do_uninstall`), installs added
+    ones (with deps — see `do_install`), regenerates homebrew/index.json, fixes ownership,
+    and rebuilds the service worker unless `rebuild=False`. Shared by the interactive CLI
+    picker and the dashboard's `/brew/apply` endpoint so the two paths never drift.
+
+    Returns {"installed": [...], "uninstalled": [...]} — the lists actually affected:
+    `installed` includes pulled-in dependencies; `uninstalled` excludes brews that
+    dependency-protection chose to keep.
+    """
+    uninstalled = do_uninstall(cfg, con, to_uninstall) if to_uninstall else []
+    installed = do_install(cfg, con, to_install) if to_install else []
+    write_index(cfg, con)
+    fix_perms(cfg)
+    if rebuild:
+        rebuild_sw(cfg)
+    return {"installed": installed, "uninstalled": uninstalled}

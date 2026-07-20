@@ -27,3 +27,8 @@ CLAUDE.md
 LICENSE
 Makefile
 docker-compose.yml
+
+# dashboard: built fresh inside the image by the dashbuilder stage
+dashboard/node_modules/
+dashboard/dist/
+src/_5etools_mgr/web/static/

@@ -11,10 +11,10 @@ from _5etools_mgr.runtime import ensure_repo, pull, meta_set, repo_head, _now
 def brew_sync(cfg: dict, con: sqlite3.Connection, *, pull_repos: bool = True) -> None:
     """Ensure homebrew repos exist, optionally pull, then (re)index into sqlite."""
     repo_dir = cfg["homebrew"]["repo_dir"]
-    fresh_repo = ensure_repo(cfg["homebrew"]["repo"], repo_dir, cfg["homebrew"]["repo_branch"])
+    fresh_repo = ensure_repo(cfg["homebrew"]["repo"], repo_dir, cfg["homebrew"]["repo_branch"], method=cfg["repos"]["method"])
     fresh_img = False
     if cfg["images"]["mode"] == "mirror":
-        fresh_img = ensure_repo(cfg["homebrew"]["img_repo"], cfg["homebrew"]["img_dir"], cfg["homebrew"]["img_branch"])
+        fresh_img = ensure_repo(cfg["homebrew"]["img_repo"], cfg["homebrew"]["img_dir"], cfg["homebrew"]["img_branch"], method=cfg["repos"]["method"])
     if pull_repos and not fresh_repo:  # a fresh clone is already at HEAD
         info("pulling homebrew repo")
         pull(repo_dir, fatal=False)

@@ -6,9 +6,9 @@ instance. It keeps the site up to date and makes homebrew from
 including **dependency resolution**, **image hosting**, and a **production-correct service worker**.
 
 The shipped CLI, `dist/5etools-mgr`, is a single self-executing [shiv](https://github.com/linkedin/shiv)
-zipapp: the runtime dependency (`InquirerPy`) is baked in, so it runs as `./5etools-mgr` with no `uv`,
-venv, or `pip` on the host. State lives in SQLite; everything is configured through a TOML file so the
-same artifact runs on any host.
+zipapp: its runtime dependencies (`InquirerPy`, and `Flask` + `gunicorn` for the dashboard) are baked in,
+so it runs as `./5etools-mgr` with no `uv`, venv, or `pip` on the host. State lives in SQLite; everything
+is configured through a TOML file so the same artifact runs on any host.
 
 The canonical source is the `src/_5etools_mgr/` package; the runnable single file is bundled from it by
 `build.py` (see [Development](#development)). The compiled `dist/` is **not committed** — download it
@@ -57,8 +57,9 @@ docker compose exec 5etools 5etools-mgr install   # clones repos, builds the sit
 
 > The compose pulls the multi-arch image published to GHCR on each release
 > (`ghcr.io/mahanmmi/5e-tools-manager:latest`). To **build from source** instead — e.g. to
-> test unreleased changes — uncomment the `build:` block in `docker-compose.yml` and run
-> `docker compose up -d --build`.
+> test unreleased changes — run `make local-docker` (builds the image locally, tagged `:latest`
+> so compose uses it instead of pulling), then `docker compose up -d`. (Or uncomment the
+> `build:` block in `docker-compose.yml` and run `docker compose up -d --build`.)
 >
 > (On first release push, GHCR creates the package linked to this repo; flip its visibility
 > to **public** under your account's Packages if you want others to pull without auth.)
@@ -109,6 +110,41 @@ and certificates over the in-image paths, then reload:
 docker compose exec 5etools 5etools-mgr wire     # rewrite the snippet + reload nginx
 ```
 
+## Dashboard
+
+A built-in web dashboard exposes **every CLI feature** from a browser — install/update, brew
+management (a live, dependency-aware picker), rebuild-sw, status, and config — at `/mgr-dash`,
+backed by a Flask API at `/mgr-api`. Long operations (multi-GB clones, `npm run build`) run as
+background jobs and stream their progress live to the page. It's the same zipapp: Flask +
+gunicorn + the built Vue SPA all ship inside `dist/5etools-mgr`.
+
+**Docker:** already running — browse to **http://localhost:8080/mgr-dash/**. It's reachable even
+before `install`, so you can log in and click *Install* from the UI.
+
+**Bare-metal:** run the server (e.g. under systemd) after `install`:
+
+```bash
+5etools-mgr serve          # gunicorn on 127.0.0.1:8000; nginx proxies /mgr-api + /mgr-dash
+```
+
+`install`/`wire` writes the `/mgr-api` + `/mgr-dash` nginx proxy blocks (via the manager-written
+snippet), so once nginx is reloaded the dashboard is reachable alongside the site.
+
+### Auth
+
+Auth is **on by default** (PBKDF2-hashed password, signed-cookie session). On first start a random
+password is generated and logged once — find it with:
+
+```bash
+docker compose logs 5etools | grep password      # Docker
+# (or the stdout of `5etools-mgr serve` / `install` anywhere)
+```
+
+Change it with `5etools-mgr dashboard passwd` (`docker compose exec 5etools 5etools-mgr dashboard passwd`).
+
+To **disable auth** for a local/loopback-only install, set `[dashboard] auth_enabled = false` in
+`config.toml`; the dashboard then loads with no login (and shows a warning banner).
+
 ## Commands
 
 | Command | What it does |
@@ -124,6 +160,8 @@ docker compose exec 5etools 5etools-mgr wire     # rewrite the snippet + reload 
 | `5etools-mgr rebuild-sw` | Rebuild the production service worker only. |
 | `5etools-mgr status` | Site version, repo revisions, `sw.js` age, brew counts, node version. |
 | `5etools-mgr config` | Print the resolved configuration. |
+| `5etools-mgr serve [--host H --port P --threads T]` | Run the web dashboard (Flask API + SPA) under gunicorn, behind nginx. |
+| `5etools-mgr dashboard passwd` | Set/change the dashboard login password. |
 
 ### Picker keys
 
@@ -153,21 +191,32 @@ It's a fuzzy prompt, so **Space types into the search filter** — it does *not*
   installed brews are rewritten to locally-served paths (`/hb/`, `/hb-img/`); a `/gh/` reverse-proxy
   covers any other `raw.githubusercontent.com` reference. In `proxy` mode nothing is mirrored and
   only the host is rewritten to `/gh/`.
+- **Repo fetch (`[repos].method`).** On `install`, each upstream repo is bootstrapped with a
+  **codeload tarball** (`tar+git`, default): a blobless `git clone` (commit+tree only) plus the
+  GitHub codeload tarball for that commit, then bound into a real git repo so `update` stays an
+  incremental `git pull`. Faster than git for many-file repos (blobless clone + tar extraction).
+  Note: codeload ignores HTTP Range, so the tarball **isn't byte-resumable** — a dropped download
+  restarts (robust retries + a complete-download cache take up the slack). Set `method = "git"`
+  for the legacy shallow clone (use it for non-GitHub mirrors or Git-LFS repos — archive tarballs
+  hold LFS pointers, not content).
 
 ## Development
 
 ```
 src/_5etools_mgr/   # canonical source package — one module per concern (edit here)
-pyproject.toml      # package metadata + runtime dep (InquirerPy) + entry point
+  web/              # Flask app + API blueprints + job runner + auth (the dashboard backend)
+pyproject.toml      # package metadata + runtime deps (InquirerPy, Flask, gunicorn) + entry point
 build.py            # bundles dist/5etools-mgr via shiv (package + deps into one zipapp)
+dashboard/          # Vue 3 SPA source — `make dash` builds it into src/_5etools_mgr/web/static/
 dist/5etools-mgr    # generated, gitignored (NOT committed) — built by make build / GitHub Actions
-Dockerfile          # multi-stage: builder (shiv) + runtime (ubuntu:26.04 + nginx + node)
+Dockerfile          # multi-stage: dashbuilder (SPA) + builder (shiv) + runtime (ubuntu:26.04 + nginx + node)
 docker-compose.yml  # service + named volumes (repos/state) + config bind-mount
-docker/             # entrypoint.sh, systemctl-shim, nginx/5etools.site
+docker/             # entrypoint.sh, systemctl-shim, nginx/5etools.site, snippet-placeholder.conf
 ```
 
 ```bash
-make build     # bundle dist/5etools-mgr from src/ via shiv (needs `pip install shiv`)
+make dash      # build the Vue SPA into src/_5etools_mgr/web/static (needs npm)
+make build     # dash + bundle dist/5etools-mgr via shiv (needs `pip install shiv`)
 make check     # compileall the package + source smoke (CI gate; no build needed)
 ```
 

@@ -21,7 +21,9 @@
 services:
   5etools:
     # Multi-arch image published to GHCR on each release (.github/workflows/release.yml).
-    # To build from source instead, uncomment `build:` below and run `docker compose up -d --build`.
+    # For local dev, `make local-docker` builds this image locally tagged :latest, so
+    # `docker compose up -d` uses it instead of pulling GHCR. (Alternatively, uncomment
+    # `build:` below and run `docker compose up -d --build`.)
     image: ghcr.io/mahanmmi/5e-tools-manager:latest
     # build:
     #   context: .

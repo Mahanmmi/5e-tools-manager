@@ -7,11 +7,11 @@ import time
 from pathlib import Path
 
 from _5etools_mgr.output import info, ok, warn, die, _c
-from _5etools_mgr.runtime import (ensure_repo, git, pull, meta_get,
+from _5etools_mgr.runtime import (ensure_repo, git, pull, meta_get, meta_set,
                                  repo_head, _sha256, _now)
 from _5etools_mgr.brew import brew_sync, installed_set, available_map, resolve
 from _5etools_mgr.install import (brew_dir, copy_brew, do_install, do_uninstall,
-                                 write_index)
+                                 write_index, apply_brew_changes)
 from _5etools_mgr.system import (guard_is_deployed, build_site, configure_nginx,
                                 fix_perms, rebuild_sw, node_major, ensure_node)
 
@@ -65,13 +65,7 @@ def interactive_manage(cfg, con) -> None:
     if not inquirer.confirm(message="Apply these changes?", default=True).execute():
         info("aborted")
         return
-    if to_uninstall:
-        do_uninstall(cfg, con, to_uninstall)
-    if to_install:
-        do_install(cfg, con, to_install)
-    write_index(cfg, con)
-    fix_perms(cfg)
-    rebuild_sw(cfg)
+    apply_brew_changes(cfg, con, to_install=to_install, to_uninstall=to_uninstall)
     ok("done")
 
 
@@ -80,8 +74,8 @@ def interactive_manage(cfg, con) -> None:
 # --------------------------------------------------------------------------- #
 def cmd_install(cfg, con, args) -> None:
     ensure_node(cfg)
-    ensure_repo(cfg["site"]["src_repo"], cfg["site"]["dir"], cfg["site"]["src_branch"])
-    ensure_repo(cfg["site"]["img_repo"], str(Path(cfg["site"]["dir"]) / "img"), cfg["site"]["img_branch"])
+    ensure_repo(cfg["site"]["src_repo"], cfg["site"]["dir"], cfg["site"]["src_branch"], method=cfg["repos"]["method"])
+    ensure_repo(cfg["site"]["img_repo"], str(Path(cfg["site"]["dir"]) / "img"), cfg["site"]["img_branch"], method=cfg["repos"]["method"])
     brew_sync(cfg, con)
     guard_is_deployed(cfg)
     # migrate any pre-existing brews into the DB
@@ -232,30 +226,133 @@ def cmd_rebuild_sw(cfg, con, args) -> None:
     rebuild_sw(cfg)
 
 
-def cmd_status(cfg, con, args) -> None:
+def gather_status(cfg, con) -> dict:
+    """Collect site/homebrew/state status as a dict (shared by `status` CLI and the
+    dashboard /status endpoint)."""
     sdir = Path(cfg["site"]["dir"])
     pkg = sdir / "package.json"
-    ver = json.loads(pkg.read_text()).get("version", "?") if pkg.is_file() else "(no site)"
+    ver = json.loads(pkg.read_text()).get("version") if pkg.is_file() else None
     sw = sdir / "sw.js"
-    swinfo = time.strftime("%Y-%m-%d %H:%M", time.localtime(sw.stat().st_mtime)) if sw.is_file() else "MISSING"
-    n = node_major()
-    print(f"site:        {sdir}  v{ver}")
-    print(f"  src @ {repo_head(str(sdir))}   img @ {repo_head(str(sdir / 'img'))}")
-    print(f"  sw.js:     {swinfo}")
-    print(f"homebrew:    {cfg['homebrew']['repo_dir']} @ {meta_get(con, 'repo_commit', '?')}  (synced {meta_get(con,'synced_at','never')})")
-    print(f"  available: {con.execute('SELECT COUNT(*) c FROM available').fetchone()['c']}")
-    print(f"  installed: {con.execute('SELECT COUNT(*) c FROM installed').fetchone()['c']}")
-    # homebrew image repo (mirror mode)
+    swinfo = (time.strftime("%Y-%m-%d %H:%M", time.localtime(sw.stat().st_mtime))
+              if sw.is_file() else None)
     imgdir = Path(cfg["homebrew"]["img_dir"])
-    if cfg["images"]["mode"] == "mirror":
-        if (imgdir / ".git").is_dir():
-            print(f"hb-images:   {imgdir} @ {repo_head(str(imgdir))}  (mirror)")
+    mirror = cfg["images"]["mode"] == "mirror"
+    img_present = mirror and (imgdir / ".git").is_dir()
+    return {
+        "site": {
+            "dir": str(sdir),
+            "version": ver,
+            "src_head": repo_head(str(sdir)),
+            "img_head": repo_head(str(sdir / "img")),
+            "sw_js": swinfo,
+        },
+        "homebrew": {
+            "repo_dir": cfg["homebrew"]["repo_dir"],
+            "repo_commit": meta_get(con, "repo_commit", "?"),
+            "synced_at": meta_get(con, "synced_at", "never"),
+            "available": con.execute("SELECT COUNT(*) c FROM available").fetchone()["c"],
+            "installed": con.execute("SELECT COUNT(*) c FROM installed").fetchone()["c"],
+        },
+        "images": {
+            "mode": cfg["images"]["mode"],
+            "img_dir": cfg["homebrew"]["img_dir"],
+            "img_head": repo_head(str(imgdir)) if img_present else None,
+            "img_present": img_present,
+            "serve_gh": cfg["images"]["serve_gh"],
+        },
+        "node": node_major(),
+    }
+
+
+def cmd_status(cfg, con, args) -> None:
+    s = gather_status(cfg, con)
+    site, hb, im, n = s["site"], s["homebrew"], s["images"], s["node"]
+    ver = site["version"] if site["version"] is not None else "(no site)"
+    print(f"site:        {site['dir']}  v{ver}")
+    print(f"  src @ {site['src_head']}   img @ {site['img_head']}")
+    print(f"  sw.js:     {site['sw_js'] or 'MISSING'}")
+    print(f"homebrew:    {hb['repo_dir']} @ {hb['repo_commit']}  (synced {hb['synced_at']})")
+    print(f"  available: {hb['available']}")
+    print(f"  installed: {hb['installed']}")
+    if im["mode"] == "mirror":
+        if im["img_present"]:
+            print(f"hb-images:   {im['img_dir']} @ {im['img_head']}  (mirror)")
         else:
-            print(f"hb-images:   {imgdir}  MISSING (run 'brew sync')")
+            print(f"hb-images:   {im['img_dir']}  MISSING (run 'brew sync')")
     else:
-        print(f"hb-images:   mode={cfg['images']['mode']} (proxy via {cfg['images']['serve_gh']})")
+        print(f"hb-images:   mode={im['mode']} (proxy via {im['serve_gh']})")
     print(f"node:        v{n}" if n else "node:        (missing)")
 
 
 def cmd_config(cfg, con, args) -> None:
     print(json.dumps(cfg, indent=2))
+
+
+# --------------------------------------------------------------------------- #
+# Dashboard
+# --------------------------------------------------------------------------- #
+def cmd_serve(cfg, con, args) -> None:
+    """Run the web dashboard (Flask API + Vue SPA) under gunicorn, behind nginx.
+
+    Long ops stream over SSE; a single worker process + threads owns the in-memory job
+    state. gunicorn is launched programmatically (no shell-out) with the already-built app
+    object, so the shiv zipapp's sys.path is inherited by the forked worker.
+    """
+    if not cfg["dashboard"]["enabled"]:
+        info("dashboard disabled ([dashboard].enabled=false) — not serving")
+        return
+    dash = cfg["dashboard"]
+    if getattr(args, "host", None):
+        dash["host"] = args.host
+    if getattr(args, "port", None):
+        dash["port"] = int(args.port)
+    if getattr(args, "threads", None):
+        dash["threads"] = int(args.threads)
+    try:
+        from gunicorn.app.base import BaseApplication
+    except ModuleNotFoundError:
+        die("gunicorn missing — rebuild the CLI (make build) or `pip install gunicorn`")
+    from _5etools_mgr.web.app import create_app
+    app = create_app(cfg)  # runs bootstrap_auth (logs the generated password if first run)
+    opts = {
+        "bind": [f"{dash['host']}:{dash['port']}"],
+        "workers": 1,            # one process: shared in-memory job/SSE state
+        "threads": int(dash["threads"]),
+        "preload_app": True,     # load the app in the arbiter; worker inherits via fork
+        "timeout": 0,            # never kill workers — long jobs + long-lived SSE streams
+        "graceful_timeout": 30,
+        "accesslog": "-",        # stdout
+        "errorlog": "-",         # stderr
+        "default_proc_name": "5etools-mgr",
+    }
+
+    class _GunicornApp(BaseApplication):
+        def __init__(self, application, options):
+            self.application = application
+            self.options = options
+            super().__init__()
+
+        def load_config(self):
+            for k, v in self.options.items():
+                self.cfg.set(k.lower(), v)
+
+        def load(self):
+            return self.application
+
+    info(f"dashboard: serving on http://{dash['host']}:{dash['port']} "
+         f"(nginx proxies {dash['public_url_prefix_api']} + {dash['public_url_prefix_dash']})")
+    _GunicornApp(app, opts).run()
+
+
+def cmd_dashboard(cfg, con, args) -> None:
+    """Dashboard admin. Currently: `passwd` sets/changes the login password."""
+    if getattr(args, "dash_cmd", None) != "passwd":
+        die("usage: 5etools-mgr dashboard passwd")
+    import getpass
+    from _5etools_mgr.web.auth import hash_password, PW_HASH_KEY
+    pw = getpass.getpass("New dashboard password: ")
+    pw2 = getpass.getpass("Confirm: ")
+    if not pw or pw != pw2:
+        die("passwords did not match (or empty)")
+    meta_set(con, PW_HASH_KEY, hash_password(pw))
+    ok("dashboard password updated")
