@@ -27,8 +27,11 @@ def _row(r, inst) -> dict:
 def _all_rows() -> list[dict]:
     con = get_con()
     inst = installed_set(con)
-    return [_row(r, inst)
+    rows = [_row(r, inst)
             for r in con.execute("SELECT * FROM available ORDER BY category, filename")]
+    # Installed brews float to the top (matches the CLI picker), then category, then filename.
+    rows.sort(key=lambda r: (not r["installed"], r["category"], r["filename"]))
+    return rows
 
 
 # --- read-only ------------------------------------------------------------- #
