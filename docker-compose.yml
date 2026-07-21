@@ -49,10 +49,11 @@ services:
 
     volumes:
       # --- config (host-editable) ---
-      # Copy config.example.toml -> config.toml to override any defaults. If config.toml is
-      # absent, Docker creates an empty entry here and the manager falls back to its built-in
-      # defaults — the site still installs and runs.
-      - ./config.toml:/etc/5etools-mgr/config.toml:ro
+      # The config mount is commented out by default: the manager runs on its built-in defaults
+      # (already tuned for the container), and binding an absent host path makes Docker create an
+      # empty directory at the target. To override any defaults, copy config.example.toml ->
+      # config.toml and uncomment the line below.
+      # - ./config.toml:/etc/5etools-mgr/config.toml:ro
 
       # --- repos + state (named volumes: persist across recreates, fast on Docker Desktop) ---
       # To inspect or back these up on the host instead, swap each named volume for a bind
