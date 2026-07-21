@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -44,25 +42,10 @@ def rebuild_sw(cfg) -> None:
 
 
 def build_site(cfg, *, seo: bool) -> None:
-    info("building site (gen + css + service worker)")
+    info("building site (npm run build: clean-jsons + gen + css + service worker)")
     ensure_deps(cfg)
     maxmb = cfg["build"].get("node_max_mb")
-    # Upstream's `npm run build` is `clean-jsons && gen && build:css && build:sw:prod`. We run
-    # every step EXCEPT `clean-jsons`: it canonicalizes JSON the upstream maintainers commit
-    # themselves (our ./data is already canonical, and `gen` doesn't depend on it), and on our
-    # dropped-in homebrew it only re-formats files (pointless) and rewrites index.json's toImport
-    # — smart-quote -> ASCII — desyncing it from the unchanged on-disk filenames -> 404s. Parsing
-    # the script (rather than hardcoding steps) keeps us tracking upstream's build composition.
-    pkg = json.loads((Path(cfg["site"]["dir"]) / "package.json").read_text())
-    steps = [s.strip() for s in pkg["scripts"]["build"].split("&&")]
-    if not any("clean-jsons" in s for s in steps):
-        # upstream build no longer contains clean-jsons — nothing to skip, run it verbatim
-        npm(cfg, "run", "build", node_max_mb=maxmb)
-    else:
-        for step in steps:
-            if not step or "clean-jsons" in step:
-                continue
-            run(shlex.split(step), cwd=cfg["site"]["dir"], env=_node_env(cfg, maxmb))
+    npm(cfg, "run", "build", node_max_mb=maxmb)
     if seo:
         info("building SEO pages")
         try:
