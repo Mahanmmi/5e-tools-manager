@@ -120,13 +120,13 @@ def nginx_snippet(cfg) -> str:
             f"location = {dash} {{ absolute_redirect off; return 302 {dash}/; }}",
             (f"location {dash}/ {{ proxy_pass {up}; proxy_set_header Host $http_host;"
              " proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
-             " proxy_set_header X-Forwarded-Proto $scheme; }}"),
+             " proxy_set_header X-Forwarded-Proto $scheme; }"),
             (f"location {api}/ {{ proxy_pass {up}; proxy_set_header Host $http_host;"
              " proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
              " proxy_set_header X-Forwarded-Proto $scheme; proxy_http_version 1.1;"
              " proxy_buffering off;"        # REQUIRED: stream SSE frames immediately
              " proxy_read_timeout 3600s;"   # long-lived SSE + long-running jobs
-             " proxy_send_timeout 3600s; }}"),
+             " proxy_send_timeout 3600s; }"),
         ]
     return "\n".join(lines) + "\n"
 
