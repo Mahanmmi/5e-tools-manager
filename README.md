@@ -21,15 +21,22 @@ from the repo's GitHub Releases (built automatically on each tag) or build it lo
 - **Build host (additionally):** `shiv` (`pip install shiv` or `uv tool install shiv`) to run `make build`.
 - Run as **root** on the server for builds / `chown` / nginx wiring.
 
-## Getting Started (Docker)
+## Getting Started
 
-The fastest path to a running, self-hosted 5etools is Docker Compose — it bundles the manager,
-nginx, Node, and git into one container, so the host needs only Docker (Docker Desktop on
-Windows/macOS, or Docker Engine on Linux). Everything below can be done from the **browser
-dashboard** *or* the **CLI**; pick whichever you like. The `docker compose` commands are identical
-across all three platforms — only the log filter in step 2 differs by shell.
+Two ways to run 5etools-mgr — both expose the same dashboard and CLI:
 
-### 1. Start the stack
+- **Docker** (recommended) — one container, no host dependencies, works on Windows/macOS/Linux.
+- **Bare metal** — run the zipapp directly on a Linux server (see [Bare metal](#bare-metal) below).
+
+### Docker
+
+The Docker Compose stack bundles the manager, nginx, Node, and git into one container, so the host
+needs only Docker (Docker Desktop on Windows/macOS, or Docker Engine on Linux). Everything below can
+be done from the **browser dashboard** *or* the **CLI**; pick whichever you like. The
+`docker compose` commands are identical across all three platforms — only the log filter in step 2
+differs by shell.
+
+#### 1. Start the stack
 
 ```bash
 git clone https://github.com/Mahanmmi/5e-tools-manager.git
@@ -39,9 +46,9 @@ docker compose up -d          # pulls the image, starts nginx + the dashboard
 
 This starts nginx (not yet serving a site) and the dashboard's gunicorn server in the background.
 The built-in defaults are already tuned for the container — you only need a `config.toml` to
-override something (see [Docker](#docker)).
+override something (see [Docker reference](#docker-reference)).
 
-### 2. Get the dashboard password
+#### 2. Get the dashboard password
 
 Auth is **on by default**. On first start a random admin password is generated and logged **once**:
 
@@ -51,12 +58,12 @@ docker compose logs 5etools | findstr password         # Windows (cmd.exe)
 docker compose logs 5etools | Select-String password   # Windows (PowerShell)
 ```
 
-### 3. Open the dashboard
+#### 3. Open the dashboard
 
 Browse to **http://localhost:8080/mgr-dash/** and log in with that password. The dashboard is
 reachable *before* `install`, so you can drive the whole setup from the UI.
 
-### 4. Install the site
+#### 4. Install the site
 
 Click **Install** in the dashboard (progress streams live over SSE), or from the CLI:
 
@@ -67,7 +74,7 @@ docker compose exec 5etools 5etools-mgr install
 `install` clones the site + image + homebrew repos, builds the site, regenerates the service worker,
 and wires nginx. When it finishes, browse to **http://localhost:8080** — your 5etools site is live.
 
-### 5. Manage it
+#### 5. Manage it
 
 From the dashboard (one-click actions with live logs) or the CLI:
 
@@ -77,7 +84,7 @@ docker compose exec -it 5etools 5etools-mgr brew       # interactive homebrew pi
 docker compose exec 5etools 5etools-mgr update         # pull upstream + upgrade installed brews
 ```
 
-### 6. Change the password
+#### 6. Change the password
 
 ```bash
 docker compose exec -it 5etools 5etools-mgr dashboard passwd
@@ -90,9 +97,10 @@ in `config.toml` (then recreate the container).
 > for manager commands — the entrypoint owns nginx, and `install`/`wire`/`brew` rely on reloading
 > that live nginx master. See [Dashboard](#dashboard) and [Commands](#commands) for full reference.
 
-## Quick start
+### Bare metal
 
-Grab the latest `5etools-mgr` from GitHub Releases (built on each tag), then on the server:
+Prefer to run the zipapp directly on the server? Grab the latest `5etools-mgr` from GitHub Releases
+(built on each tag), then as root (see [Requirements](#requirements)):
 
 ```bash
 cp config.example.toml config.toml          # edit paths/URLs for your host
@@ -111,40 +119,20 @@ self-contained: only Python ≥ 3.11 is needed at runtime.)
 6. configures nginx to serve homebrew images + cache-bust `sw.js`,
 7. symlinks `/usr/local/bin/5etools-mgr`, and resets ownership to `www_user`.
 
-## Docker
+## Docker reference
 
-Run the whole stack — manager **and** nginx — in a container, so it works on Windows (Docker
-Desktop) or any Linux/macOS host without installing Python, Node, git, or nginx locally. The
-image is `ubuntu:26.04` + nginx + git + Node 24 + the manager zipapp; the container runs nginx
-in the foreground and you drive the manager against it with `docker compose exec`.
+The image behind the [Getting Started](#getting-started) walkthrough, plus its mounts and TLS — for
+when you want to go beyond the built-in defaults. The runtime image is `ubuntu:26.04` + nginx + git
++ Node 24 + the manager zipapp; the container runs nginx in the foreground.
 
-```bash
-cp config.example.toml config.toml            # optional; defaults already work for Docker
-docker compose up -d                          # pulls the published image, starts nginx (serves nothing yet)
-docker compose exec 5etools 5etools-mgr install   # clones repos, builds the site, wires nginx
-```
-
-> The compose pulls the multi-arch image published to GHCR on each release
-> (`ghcr.io/mahanmmi/5e-tools-manager:latest`). To **build from source** instead — e.g. to
-> test unreleased changes — run `make local-docker` (builds the image locally, tagged `:latest`
-> so compose uses it instead of pulling), then `docker compose up -d`. (Or uncomment the
-> `build:` block in `docker-compose.yml` and run `docker compose up -d --build`.)
+> Compose pulls the multi-arch image published to GHCR on each release
+> (`ghcr.io/mahanmmi/5e-tools-manager:latest`). To **build from source** instead — e.g. to test
+> unreleased changes — run `make local-docker` (builds the image locally, tagged `:latest` so
+> compose uses it instead of pulling), then `docker compose up -d`. (Or uncomment the `build:`
+> block in `docker-compose.yml` and run `docker compose up -d --build`.)
 >
-> (On first release push, GHCR creates the package linked to this repo; flip its visibility
-> to **public** under your account's Packages if you want others to pull without auth.)
-
-Then browse to **http://localhost:8080**. Manage it like the bare-metal install, just prefixed
-with `docker compose exec 5etools`:
-
-```bash
-docker compose exec 5etools 5etools-mgr status
-docker compose exec 5etools 5etools-mgr brew              # interactive picker (needs a TTY → exec -it)
-docker compose exec 5etools 5etools-mgr update
-```
-
-> Always use `exec` (against the running container), never `docker compose run`, for manager
-> commands — the entrypoint owns nginx, and `install`/`wire`/`brew` rely on reloading that live
-> nginx master.
+> (On first release push, GHCR creates the package linked to this repo; flip its visibility to
+> **public** under your account's Packages if you want others to pull without auth.)
 
 ### Mounts (nothing is re-cloned on recreate)
 
