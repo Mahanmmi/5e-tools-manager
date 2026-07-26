@@ -21,6 +21,75 @@ from the repo's GitHub Releases (built automatically on each tag) or build it lo
 - **Build host (additionally):** `shiv` (`pip install shiv` or `uv tool install shiv`) to run `make build`.
 - Run as **root** on the server for builds / `chown` / nginx wiring.
 
+## Getting Started (Docker)
+
+The fastest path to a running, self-hosted 5etools is Docker Compose — it bundles the manager,
+nginx, Node, and git into one container, so the host needs only Docker (Docker Desktop on
+Windows/macOS, or Docker Engine on Linux). Everything below can be done from the **browser
+dashboard** *or* the **CLI**; pick whichever you like. The `docker compose` commands are identical
+across all three platforms — only the log filter in step 2 differs by shell.
+
+### 1. Start the stack
+
+```bash
+git clone https://github.com/Mahanmmi/5e-tools-manager.git
+cd 5e-tools-manager
+docker compose up -d          # pulls the image, starts nginx + the dashboard
+```
+
+This starts nginx (not yet serving a site) and the dashboard's gunicorn server in the background.
+The built-in defaults are already tuned for the container — you only need a `config.toml` to
+override something (see [Docker](#docker)).
+
+### 2. Get the dashboard password
+
+Auth is **on by default**. On first start a random admin password is generated and logged **once**:
+
+```bash
+docker compose logs 5etools | grep password            # macOS / Linux / Git Bash
+docker compose logs 5etools | findstr password         # Windows (cmd.exe)
+docker compose logs 5etools | Select-String password   # Windows (PowerShell)
+```
+
+### 3. Open the dashboard
+
+Browse to **http://localhost:8080/mgr-dash/** and log in with that password. The dashboard is
+reachable *before* `install`, so you can drive the whole setup from the UI.
+
+### 4. Install the site
+
+Click **Install** in the dashboard (progress streams live over SSE), or from the CLI:
+
+```bash
+docker compose exec 5etools 5etools-mgr install
+```
+
+`install` clones the site + image + homebrew repos, builds the site, regenerates the service worker,
+and wires nginx. When it finishes, browse to **http://localhost:8080** — your 5etools site is live.
+
+### 5. Manage it
+
+From the dashboard (one-click actions with live logs) or the CLI:
+
+```bash
+docker compose exec 5etools 5etools-mgr status        # site version, repo revisions, brew counts
+docker compose exec -it 5etools 5etools-mgr brew       # interactive homebrew picker (needs a TTY)
+docker compose exec 5etools 5etools-mgr update         # pull upstream + upgrade installed brews
+```
+
+### 6. Change the password
+
+```bash
+docker compose exec -it 5etools 5etools-mgr dashboard passwd
+```
+
+Or disable auth entirely for a loopback-only install by setting `[dashboard] auth_enabled = false`
+in `config.toml` (then recreate the container).
+
+> **Always use `docker compose exec`** (against the running container), never `docker compose run`,
+> for manager commands — the entrypoint owns nginx, and `install`/`wire`/`brew` rely on reloading
+> that live nginx master. See [Dashboard](#dashboard) and [Commands](#commands) for full reference.
+
 ## Quick start
 
 Grab the latest `5etools-mgr` from GitHub Releases (built on each tag), then on the server:
@@ -136,7 +205,9 @@ Auth is **on by default** (PBKDF2-hashed password, signed-cookie session). On fi
 password is generated and logged once — find it with:
 
 ```bash
-docker compose logs 5etools | grep password      # Docker
+docker compose logs 5etools | grep password            # macOS / Linux / Git Bash
+docker compose logs 5etools | findstr password         # Windows (cmd.exe)
+docker compose logs 5etools | Select-String password   # Windows (PowerShell)
 # (or the stdout of `5etools-mgr serve` / `install` anywhere)
 ```
 
