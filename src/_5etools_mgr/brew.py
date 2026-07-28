@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from _5etools_mgr.output import info, ok, warn, die
-from _5etools_mgr.runtime import ensure_repo, pull, meta_set, repo_head, _now
+from _5etools_mgr.runtime import ensure_repo, pull, IMG_PULL_TIMEOUT, meta_set, repo_head, _now
 
 
 def brew_sync(cfg: dict, con: sqlite3.Connection, *, pull_repos: bool = True) -> None:
@@ -21,7 +21,7 @@ def brew_sync(cfg: dict, con: sqlite3.Connection, *, pull_repos: bool = True) ->
     if (pull_repos and cfg["images"]["mode"] == "mirror" and not fresh_img
             and Path(cfg["homebrew"]["img_dir"], ".git").is_dir()):
         info("pulling homebrew-img repo")
-        pull(cfg["homebrew"]["img_dir"], fatal=False)
+        pull(cfg["homebrew"]["img_dir"], fatal=False, timeout=IMG_PULL_TIMEOUT)
     _reindex(repo_dir, con)
     meta_set(con, "repo_commit", repo_head(repo_dir))
     meta_set(con, "synced_at", _now())

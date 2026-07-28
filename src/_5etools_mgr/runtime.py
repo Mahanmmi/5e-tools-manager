@@ -303,7 +303,9 @@ def _tar_git_clone(url: str, dest: str, branch: str, retries: int) -> bool:
     if not fresh:
         # Reused an older .git: the cached tarball assembled an older commit. Catch up to the
         # branch tip incrementally (never a full re-download). No-op if already at HEAD.
-        pull(dest, fatal=False)
+        # Unbounded: this is install's bootstrap, which legitimately fetches large blobs to
+        # reach tip on a flaky link — it must not be cut short by the update-time pull cap.
+        pull(dest, fatal=False, timeout=0)
     tmp.unlink(missing_ok=True)   # assembly complete — free the cache (a re-run re-downloads)
     dirty = git(["status", "--porcelain"], cwd=dest, capture=True).stdout.strip()
     if dirty:
@@ -320,17 +322,91 @@ def repo_head(dest: str) -> str:
         return "?"
 
 
-def pull(dest: str, *, fatal: bool = True) -> None:
-    # Fail fast (low-speed timeout) so an unreachable remote falls back to the local
-    # mirror in seconds instead of hanging — homebrew management must not block on the network.
-    r = run(["git", "-c", "safe.directory=*", *CLONE_GIT_OPTS, "pull", "--ff-only"],
-            cwd=dest, check=False, capture=True)
-    if r.returncode != 0:
-        last = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "unknown"
-        msg = f"pull failed in {dest}: {last}"
-        if fatal:
-            die(msg)
-        warn(msg + " — continuing with the local mirror")
+def _git_err(stderr: str) -> str:
+    """Condense git stderr into the diagnostic lines. Git's real errors are prefixed with
+    `error:`/`fatal:` (often followed by an indented file list); its *last* line is usually
+    the least useful part — a bare `Aborting` or an informational `Updating a..b` — so the old
+    "last line only" summary surfaced none of the cause (e.g. which file blocked the pull)."""
+    lines = [ln for ln in (stderr or "").splitlines() if ln.strip()]
+    if not lines:
+        return "unknown"
+    keep: list[str] = []
+    for ln in lines:
+        if ln.lstrip().startswith(("error:", "fatal:", "remote:")):
+            keep.append(ln.strip())
+        elif keep and (ln.startswith(("\t", " ")) or ln.startswith("- ")):  # file list under it
+            keep.append(ln.strip())
+    if not keep:   # no prefixed error line — keep everything but git's terse conclusions
+        keep = [ln.strip() for ln in lines
+                if not ln.lstrip().startswith(("Aborting", "Updating", "From ", "warning:"))]
+    if not keep:
+        keep = [lines[-1].strip()]
+    return " ; ".join(dict.fromkeys(keep))[:500]   # de-dup, preserve order, cap length
+
+
+# Hard wall-clock caps (seconds) bounding an incremental `update` pull, so a stalled fetch on a
+# flaky link fails the pull instead of hanging a dashboard job forever (git's low-speed timer
+# complements but can't replace this — it doesn't cover every stall phase). Source repos are
+# small and get a generous window; image repos are multi-GB and best-effort — if they can't
+# finish in time we keep the existing mirror (images may lag behind). `timeout=0` disables the
+# cap: install's bootstrap downloads are legitimately lengthy and have their own retry, so they
+# stay unbounded.
+PULL_TIMEOUT = 600
+IMG_PULL_TIMEOUT = 300
+
+
+def _local_change_conflicts(stderr: str) -> list[str]:
+    """Files git names when a fast-forward would overwrite local working-tree changes:
+        error: Your local changes to the following files would be overwritten by merge:
+    \tfile/one.json
+    \tfile/two.json
+    We restore ONLY these rather than the whole tree: a blanket `checkout -- .` on a blobless
+    clone with many stale images fetches every blob and times out, but only the files the merge
+    actually touches need to be clean."""
+    files: list[str] = []
+    in_list = False
+    for ln in (stderr or "").splitlines():
+        if "would be overwritten by merge" in ln:
+            in_list = True
+            continue
+        if not in_list:
+            continue
+        if ln.startswith((" ", "\t")):          # indented file path
+            if ln.strip():
+                files.append(ln.strip())
+        elif ln.strip():                        # first non-indented line ends the list
+            break
+    return files
+
+
+def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
+    # Remote is authoritative. On a recoverable failure we fix it and retry (max 3 attempts):
+    #  - local changes blocking the ff merge -> restore just those files (cheap; see helper);
+    #  - a stale index.lock left by a `timeout`-killed git -> remove it.
+    # Untracked files (installed brews, generated pages) are never touched. `timeout=0` =>
+    # unbounded (install bootstrap).
+    def _argv(args: list[str]) -> list[str]:
+        return (["timeout", str(timeout)] if timeout else []) + \
+               ["git", "-c", "safe.directory=*", *CLONE_GIT_OPTS, *args]
+
+    r = None
+    for _ in range(3):
+        r = run(_argv(["pull", "--ff-only"]), cwd=dest, check=False, capture=True)
+        if r.returncode == 0:
+            return
+        files = _local_change_conflicts(r.stderr)
+        if files:                               # remote wins: clean only the blocking files
+            run(_argv(["checkout", "--", *files]), cwd=dest, check=False, capture=True)
+            continue
+        if r.stderr and "index.lock" in r.stderr:   # a killed git left its lock behind
+            (Path(dest) / ".git" / "index.lock").unlink(missing_ok=True)
+            continue
+        break                                   # genuine failure — stop retrying
+    why = "timed out" if (r and r.returncode == 124) else _git_err(r.stderr if r else "")
+    msg = f"pull failed in {dest}: {why}"
+    if fatal:
+        die(msg)
+    warn(msg + " — continuing with the local mirror")
 
 
 # --------------------------------------------------------------------------- #
