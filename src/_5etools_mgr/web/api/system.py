@@ -45,13 +45,16 @@ def _do_install(cfg, con):
 def update():
     cfg = current_app.config["FETOOLS_CFG"]
     data = request.get_json(silent=True) or {}
-    jid = jobs.submit(cfg, "update", _do_update, {"no_seo": bool(data.get("no_seo"))})
+    jid = jobs.submit(cfg, "update", _do_update, {
+        "no_seo": bool(data.get("no_seo")),
+        "long_pull": bool(data.get("long_pull")),
+    })
     return jsonify({"job_id": jid}), 202
 
 
-def _do_update(cfg, con, no_seo=False):
+def _do_update(cfg, con, no_seo=False, long_pull=False):
     from _5etools_mgr.commands import cmd_update
-    cmd_update(cfg, con, Namespace(no_seo=no_seo))
+    cmd_update(cfg, con, Namespace(no_seo=no_seo, long_pull=long_pull))
 
 
 @bp.post("/rebuild-sw")

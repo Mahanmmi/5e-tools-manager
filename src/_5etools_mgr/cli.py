@@ -22,6 +22,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     up = sub.add_parser("update", help="pull repos, upgrade brews, rebuild site + service worker")
     up.add_argument("--no-seo", action="store_true", help="skip SEO page generation")
+    up.add_argument("--long-pull", action="store_true",
+                    help="allow pulls up to 1h (catch up far-behind repos on a slow/flaky link)")
 
     b = sub.add_parser("brew", help="manage homebrew (interactive by default)")
     bs = b.add_subparsers(dest="brew_cmd")

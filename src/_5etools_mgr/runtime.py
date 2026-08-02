@@ -351,8 +351,13 @@ def _git_err(stderr: str) -> str:
 # finish in time we keep the existing mirror (images may lag behind). `timeout=0` disables the
 # cap: install's bootstrap downloads are legitimately lengthy and have their own retry, so they
 # stay unbounded.
-PULL_TIMEOUT = 600
-IMG_PULL_TIMEOUT = 300
+# Source repos are small (JSON); image repos are multi-GB, so they get a larger default window.
+PULL_TIMEOUT = 600       # 10 min — homebrew / site source
+IMG_PULL_TIMEOUT = 1800  # 30 min — site-img / homebrew-img (large deltas)
+# Opt-in "long pull" (CLI `--long-pull` / dashboard checkbox): lets a pull run up to an hour so
+# a far-behind repo can catch up on a slow/flaky link (the delta fetch can be large). Routine
+# updates stay bounded; this is for the occasional big catch-up.
+LONG_PULL_TIMEOUT = 3600
 
 
 def _merge_conflicts(stderr: str) -> list[str]:
