@@ -427,6 +427,11 @@ def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
             (Path(dest) / ".git" / "index.lock").unlink(missing_ok=True)
             continue
         break                                   # genuine failure — stop retrying
+    # A `timeout`-killed fetch leaves a partial tmp_pack_* under .git/objects/pack/ (git's pack
+    # protocol can't resume, so the next attempt re-downloads from zero). gc the garbage so it
+    # doesn't accumulate into multi-GB bloat across repeated catch-up attempts. Best-effort.
+    run(["git", "-c", "safe.directory=*", "gc", "--prune=now"],
+        cwd=dest, check=False, capture=True)
     why = "timed out" if (r and r.returncode == 124) else _git_err(r.stderr if r else "")
     msg = f"pull failed in {dest}: {why}"
     if fatal:
