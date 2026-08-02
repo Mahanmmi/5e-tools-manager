@@ -408,6 +408,54 @@ def _remove_paths(dest: str, files: list[str]) -> None:
             p.unlink(missing_ok=True)
 
 
+def _stream(cmd: list[str], cwd: str | Path | None, on_line) -> tuple[int, str]:
+    """Run `cmd`, streaming merged stdout+stderr to `on_line` as produced — split on \\r OR \\n so
+    git's in-place `Receiving objects: X%` updates (\\r-terminated) arrive live, not just the
+    \\n phase ends. Returns (returncode, full_output). Low-latency via BufferedReader.read1 (no
+    os/fileno). The coreutils `timeout` wrapper relays git's output, so streaming still works
+    under a bounded pull, and a timeout-kill closes the pipe -> read1 hits EOF -> loop ends."""
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    out: list[bytes] = []
+    buf = ""
+    try:
+        while True:
+            chunk = proc.stdout.read1(4096)
+            if not chunk:
+                break
+            out.append(chunk)
+            buf += chunk.decode("utf-8", "replace")
+            *segs, buf = re.split(r"[\r\n]", buf)
+            for s in segs:
+                on_line(s)
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+    return rc, b"".join(out).decode("utf-8", "replace")
+
+
+def _progress_emitter():
+    """A throttled on_line for git --progress: dedupes consecutive identical lines and rate-
+    limits the chatty `X%` updates to ~1 per 2s, while always passing phase milestones / errors
+    through. Routes via output.info — in web mode each kept line becomes a live SSE event on the
+    job log; in CLI mode it prints. Keeps a long pull from flooding the buffer."""
+    state = {"last": "", "t": 0.0}
+    _important = ("done", "error", "fatal", "Aborting", "remote:", "Updating", "Fast-forward")
+
+    def _emit(line: str) -> None:
+        s = line.strip()
+        if not s:
+            return
+        now = time.monotonic()
+        if s == state["last"]:
+            return
+        if not any(k in s for k in _important) and now - state["t"] < 2.0:
+            return
+        state["last"] = s
+        state["t"] = now
+        info(s)
+    return _emit
+
+
 def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
     # Remote is authoritative. On a recoverable failure we fix it and retry (max 3 attempts):
     #  - local changes blocking the ff merge -> restore just those files (cheap; see helper);
@@ -418,19 +466,22 @@ def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
         return (["timeout", str(timeout)] if timeout else []) + \
                ["git", "-c", "safe.directory=*", *CLONE_GIT_OPTS, *args]
 
-    r = None
+    rc, out = -1, ""
+    emit = _progress_emitter()
     for _ in range(3):
         # --no-rebase: force a merge-fast-forward regardless of the host's pull.rebase config
         # (a rebase would replay local commits and fail differently than the "would be
         # overwritten by merge" conflicts we recover from below).
-        r = run(_argv(["pull", "--no-rebase", "--ff-only"]), cwd=dest, check=False, capture=True)
-        if r.returncode == 0:
+        # --progress + _stream: live-stream remote:/Receiving-objects: progress to the job log.
+        rc, out = _stream(_argv(["pull", "--no-rebase", "--ff-only", "--progress"]),
+                          cwd=dest, on_line=emit)
+        if rc == 0:
             return
-        conflicts = _merge_conflicts(r.stderr)
+        conflicts = _merge_conflicts(out)
         if conflicts:                           # remote wins: remove blockers; merge recreates
             _remove_paths(dest, conflicts)      # them (no blob fetch — unlike checkout -- <f>)
             continue
-        if r.stderr and "index.lock" in r.stderr:   # a killed git left its lock behind
+        if out and "index.lock" in out:         # a killed git left its lock behind
             (Path(dest) / ".git" / "index.lock").unlink(missing_ok=True)
             continue
         break                                   # genuine failure — stop retrying
@@ -439,7 +490,7 @@ def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
     # doesn't accumulate into multi-GB bloat across repeated catch-up attempts. Best-effort.
     run(["git", "-c", "safe.directory=*", "gc", "--prune=now"],
         cwd=dest, check=False, capture=True)
-    why = "timed out" if (r and r.returncode == 124) else _git_err(r.stderr if r else "")
+    why = "timed out" if rc == 124 else _git_err(out)
     msg = f"pull failed in {dest}: {why}"
     if fatal:
         die(msg)
