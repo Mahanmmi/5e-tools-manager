@@ -355,30 +355,29 @@ PULL_TIMEOUT = 600
 IMG_PULL_TIMEOUT = 300
 
 
-def _merge_conflicts(stderr: str) -> list[tuple[str, bool]]:
-    """Files git names when a fast-forward can't proceed, as (path, untracked) pairs. Git emits
-    two flavors — tracked ('Your local changes ... would be overwritten by merge') and untracked
-    ('The following untracked working tree files ...') — each followed by an indented file list,
-    and a single pull can contain several blocks. We restore tracked files to HEAD and remove
-    untracked ones so the merge can recreate them (remote is authoritative). Only these are
-    touched: a blanket `checkout -- .` on a blobless clone with many stale images fetches every
-    blob and times out before reaching the one file that actually blocks the merge."""
-    pairs: list[tuple[str, bool]] = []
+def _merge_conflicts(stderr: str) -> list[str]:
+    """Files git names when a fast-forward can't proceed — either tracked files with local
+    changes ('Your local changes ... would be overwritten by merge') or untracked files in the
+    way ('The following untracked working tree files ...'), each followed by an indented file
+    list (one pull can contain several blocks). We REMOVE these and let the merge recreate them
+    rather than restoring to HEAD: on a blobless clone `git checkout -- <f>` first fetches the
+    OLD blob (slow — every stale image, times out), whereas removing lets the ff merge write the
+    new content, fetching only the small delta. A ff merge recreates a removed tracked file just
+    like an untracked one (verified empirically)."""
+    files: list[str] = []
     in_list = False
-    cur_untracked = False
     for ln in (stderr or "").splitlines():
         if "would be overwritten by merge" in ln:
             in_list = True
-            cur_untracked = "untracked" in ln.lower()
             continue
         if not in_list:
             continue
         if ln.startswith((" ", "\t")):          # indented file path
             if ln.strip():
-                pairs.append((ln.strip(), cur_untracked))
+                files.append(ln.strip())
         elif ln.strip():                        # first non-indented line ends this list
             in_list = False
-    return pairs
+    return files
 
 
 def _remove_paths(dest: str, files: list[str]) -> None:
@@ -409,17 +408,15 @@ def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
 
     r = None
     for _ in range(3):
-        r = run(_argv(["pull", "--ff-only"]), cwd=dest, check=False, capture=True)
+        # --no-rebase: force a merge-fast-forward regardless of the host's pull.rebase config
+        # (a rebase would replay local commits and fail differently than the "would be
+        # overwritten by merge" conflicts we recover from below).
+        r = run(_argv(["pull", "--no-rebase", "--ff-only"]), cwd=dest, check=False, capture=True)
         if r.returncode == 0:
             return
         conflicts = _merge_conflicts(r.stderr)
-        if conflicts:                           # remote wins: clean only the blocking files
-            tracked = [f for f, u in conflicts if not u]
-            untracked = [f for f, u in conflicts if u]
-            if tracked:                         # restore tracked files to HEAD
-                run(_argv(["checkout", "--", *tracked]), cwd=dest, check=False, capture=True)
-            if untracked:                       # remove so the merge recreates them
-                _remove_paths(dest, untracked)
+        if conflicts:                           # remote wins: remove blockers; merge recreates
+            _remove_paths(dest, conflicts)      # them (no blob fetch — unlike checkout -- <f>)
             continue
         if r.stderr and "index.lock" in r.stderr:   # a killed git left its lock behind
             (Path(dest) / ".git" / "index.lock").unlink(missing_ok=True)
