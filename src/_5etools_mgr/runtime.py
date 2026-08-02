@@ -23,8 +23,11 @@ def run(cmd: list[str], cwd: str | Path | None = None, check: bool = True,
 
 
 def git(args: list[str], cwd: str | Path | None = None, capture: bool = False, check: bool = True):
-    # `-c safe.directory=*` avoids "dubious ownership" when files are owned by www-data
-    return run(["git", "-c", "safe.directory=*", *args], cwd=cwd, capture=capture, check=check)
+    # `-c safe.directory=*` avoids "dubious ownership" when files are owned by www-data.
+    # `core.filemode=false` ignores executable-bit drift (e.g. tarball extraction) so mode-only
+    # diffs never show as "modified" and block a pull — we serve files via nginx, exec bit is moot.
+    return run(["git", "-c", "safe.directory=*", "-c", "core.filemode=false", *args],
+               cwd=cwd, capture=capture, check=check)
 
 
 # --------------------------------------------------------------------------- #
@@ -80,6 +83,7 @@ CLONE_GIT_OPTS = [
     "-c", "http.postBuffer=524288000",
     "-c", "http.lowSpeedLimit=1000",
     "-c", "http.lowSpeedTime=60",
+    "-c", "core.filemode=false",   # ignore exec-bit drift so mode-only diffs don't block pulls
 ]
 
 
@@ -256,6 +260,9 @@ def _extract_tarball(tmp: Path, dest: Path) -> None:
             out.parent.mkdir(parents=True, exist_ok=True)
             with tf.extractfile(m) as fh:
                 out.write_bytes(fh.read())
+            # NB: write_bytes lands files 0644, stripping any 0755 git tracks — we don't restore
+            # the mode; instead git is told core.filemode=false (see git()/CLONE_GIT_OPTS) so the
+            # resulting mode-only diffs are ignored and never block a pull.
 
 
 def _tar_git_clone(url: str, dest: str, branch: str, retries: int) -> bool:
