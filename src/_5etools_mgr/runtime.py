@@ -55,7 +55,11 @@ _GIT_CONFIG_PAIRS = [
     ("http.version",       "HTTP/1.1"),   # transport hardening for flaky/proxied links
     ("http.postBuffer",    "524288000"),
     ("http.lowSpeedLimit", "1000"),       # <1KB/s stall detection ...
-    ("http.lowSpeedTime",  "60"),         # ... abort after 60s so a stalled link fails fast
+    ("http.lowSpeedTime",  "300"),        # ... abort after 5min so a stalled link fails fast. 60s was
+    #   too aggressive for the image repo's blob fetch on a slow link (a blobless clone lazy-fetches
+    #   new image blobs during reset --hard; a brief stall during server-side pack assembly would
+    #   trip `curl 28 Operation too slow` and abort a legitimate, near-complete fetch). The wall-clock
+    #   `pull_timeout` is the real bound; this just kills genuinely-dead links sooner.
 ]
 
 
@@ -444,6 +448,19 @@ def _git_err(stderr: str) -> str:
     return " ; ".join(dict.fromkeys(keep))[:500]   # de-dup, preserve order, cap length
 
 
+def _looks_like_conn_reset(text: str) -> bool:
+    """True when git aborted a fetch without emitting a `fatal:`/`error:` cause — i.e. the
+    remote/proxy dropped the upload-pack connection mid-fetch (git prints a bare `Aborting`, often
+    right after a `POST git-upload-pack` line, and no diagnosis). This is the flaky/restricted-egress
+    failure mode; distinguishing it from a real git error keeps the warning actionable."""
+    t = text or ""
+    if not t.strip():
+        return False
+    if not any(ln.lstrip().startswith(("Aborting", "POST git-upload-pack")) for ln in t.splitlines()):
+        return False
+    return not any(ln.lstrip().startswith(("error:", "fatal:")) for ln in t.splitlines())
+
+
 # Per-pull wall-clock cap (seconds). A stalled fetch on a flaky link should fail the pull (and
 # keep the existing mirror) rather than hang a dashboard job forever — git's own low-speed timer
 # complements but can't replace this (it doesn't cover every stall phase). This is a SINGLE cap
@@ -465,44 +482,6 @@ def pull_timeout_for(cfg: dict, override: int | None = None) -> int:
     if override is not None:
         return int(override)
     return int(cfg.get("repos", {}).get("pull_timeout", PULL_TIMEOUT))
-
-
-def _merge_conflicts(stderr: str) -> list[str]:
-    """Files git names when a fast-forward can't proceed — either tracked files with local
-    changes ('Your local changes ... would be overwritten by merge') or untracked files in the
-    way ('The following untracked working tree files ...'), each followed by a TAB-indented file
-    list (one pull can contain several blocks). We REMOVE these and let the merge recreate them
-    rather than restoring to HEAD: on a blobless clone `git checkout -- <f>` first fetches the
-    OLD blob (slow — every stale image, times out), whereas removing lets the ff merge write the
-    new content, fetching only the small delta. A ff merge recreates a removed tracked file just
-    like an untracked one (verified empirically).
-
-    Git indents the blocked-file list with a TAB; ref-update lines and merge file-stats use
-    spaces, so TAB-indented lines are unambiguously the files. We collect them whenever the
-    conflict header is present — order-independent, so this works whether the header and file
-    list arrive together (the subprocess `_stream` merger, in temporal order) or SPLIT (GitPython
-    routes the header to `GitCommandError.stderr` and the file list to the progress callback's
-    `line_dropped`)."""
-    text = stderr or ""
-    if "would be overwritten by merge" not in text:
-        return []
-    return [ln.strip() for ln in text.splitlines() if ln.startswith("\t") and ln.strip()]
-
-
-def _remove_paths(dest: str, files: list[str]) -> None:
-    """Remove untracked files/dirs blocking a merge. Paths are repo-relative (from git's conflict
-    list); anything resolving outside the repo is refused (defensive against path traversal)."""
-    base = Path(dest).resolve()
-    for f in files:
-        p = (base / f).resolve()
-        try:
-            p.relative_to(base)
-        except ValueError:
-            continue
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-        else:
-            p.unlink(missing_ok=True)
 
 
 def _stream(cmd: list[str], cwd: str | Path | None, on_line) -> tuple[int, str]:
@@ -562,42 +541,159 @@ def _progress_emitter(sink=None):
 
 
 def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
-    # Remote-authoritative incremental `git pull --ff-only --no-rebase`, bounded by a wall-clock
-    # cap, with recovery for local-change/index.lock conflicts. See `_pull_gitpython` (default)
-    # and `_pull_subprocess` (fallback). `timeout=0` => unbounded (install bootstrap).
+    """Remote-authoritative update: `git fetch origin` then `git reset --hard origin/<branch>`.
+
+    This replaces `git pull --ff-only`. The hard reset advances HEAD to the fetched upstream tip and
+    FORCE-overwrites any stale untracked files in its way — so there is no "untracked working tree
+    files would be overwritten by merge" whack-a-mole, which is what broke the multi-GB image repo:
+    interrupted blob-fetches had left hundreds of stale untracked images that blocked every ff
+    merge, and the per-attempt conflict list GitPython surfaced was only partial, so the 3-retry
+    recovery never converged. `reset --hard` sidesteps merges entirely.
+
+    On a blobless clone the reset's checkout phase lazy-fetches the new blobs — the slow part,
+    bounded by `timeout` (the `[repos].pull_timeout` wall-clock cap). `timeout=0` => unbounded
+    (install bootstrap catch-up). Safe for both repos: neither carries local commits, and untracked
+    installed brews (the site repo's `homebrew/*.json`) don't collide with upstream paths, so
+    `reset --hard` preserves them; tracked local modifications (e.g. a regenerated `index.json`) are
+    discarded, which is correct — the tool regenerates that from disk.
+
+    See `_pull_gitpython` (default) and `_pull_subprocess` (fallback)."""
     if _PULL_VIA_GITPYTHON:
         _pull_gitpython(dest, fatal=fatal, timeout=timeout)
     else:
         _pull_subprocess(dest, fatal=fatal, timeout=timeout)
 
 
-# Default pull path is GitPython's `Remote.pull` with a `RemoteProgress` sink (fetch-phase stderr
-# streams live to the dashboard SSE feed) plus `kill_after_timeout` (replacing the coreutils
-# `timeout` wrapper). GitPython's progress callback only sees STDERR, so git's merge result on
-# STDOUT (`Updating a..b` / `Fast-forward` / `Already up to date.`) is synthesized from the
-# pre/post-pull HEAD — see `_pull_gitpython`. The exact previous subprocess implementation is
-# retained as `_pull_subprocess` behind this flag: flip to False to fall back to the manual
-# streamer (byte-exact stdout+stderr merge, incl. file-stat lines) if the synthesized feed ever
-# looks wrong in production.
+# fetch + reset --hard, in two implementations behind `_PULL_VIA_GITPYTHON`. The GitPython path
+# uses `Remote.fetch(progress=...)` (fetch-phase stderr streams live to the dashboard SSE feed via a
+# `RemoteProgress` sink) plus `kill_after_timeout` (the wall-clock cap); the reset is streamed
+# through `_stream` so its `Updating files: X%` checkout phase (the slow blob-fetch on a blobless
+# clone) flows live too. The exact subprocess implementation is retained as `_pull_subprocess`:
+# flip `_PULL_VIA_GITPYTHON` to False to fall back to the manual streamer (byte-exact stdout+stderr
+# merge) if the GitPython feed ever looks wrong in production.
 _PULL_VIA_GITPYTHON = True
+
+
+def _pull_fail(dest: str, fatal: bool, why: str) -> None:
+    msg = f"pull failed in {dest}: {why}"
+    if fatal:
+        die(msg)
+    warn(msg + " — continuing with the local mirror")
+
+
+def _classify_pull_err(full: str, timed_out: bool) -> str:
+    """Summarize a fetch/reset failure for the warning. `_git_err` over the FULL text (stderr +
+    progress-captured lines) — GitPython routes `error:`/`fatal:` lines to `error_lines`, not
+    `e.stderr`, so summarizing only `e.stderr` surfaced "unknown" and hid the real cause. A bare
+    `Aborting` with no `error:`/`fatal:` cause is tagged as a likely connection reset (the flaky/
+    restricted-egress failure mode; homebrew-img, the largest repo, hits it first)."""
+    if timed_out:
+        return "timed out"
+    why = _git_err(full)
+    if _looks_like_conn_reset(full):
+        if why and why != "unknown":
+            return f"{why} (likely remote/proxy connection reset during fetch)"
+        return "likely remote/proxy connection reset during fetch"
+    return why
+
+
+def _timeout_argv(timeout: int, args: list[str]) -> list[str]:
+    """`[timeout N] git <config> <args>` — the bounded argv for the subprocess streamer. `timeout=0`
+    omits the coreutils wrapper (unbounded, for the install bootstrap catch-up)."""
+    return (["timeout", str(timeout)] if timeout else []) + ["git", *_git_config_argv(), *args]
+
+
+def _is_timeout_msg(full: str) -> bool:
+    # kill_after_timeout surfaces as either "error: process killed because it timed out.
+    # kill_after_timeout=N seconds" (handle_process_output — the Remote.fetch+progress path) or
+    # "Timeout: the command ... did not complete in N secs." (execute). NOTE: kill_after_timeout
+    # only SIGKILLs the parent git, not the fetch child, so on a stalled NETWORK fetch the cap is a
+    # lower bound: the pull surfaces once the remote drops the connection, not at N secs.
+    return "did not complete in" in full or "kill_after_timeout" in full
+
+
+def _gc(repo) -> None:
+    """Best-effort `git gc --prune=now` after a failed fetch — a killed fetch leaves a partial
+    tmp_pack_* under .git/objects/pack/ (git's pack protocol can't resume), so gc the garbage before
+    it bloats into multi-GB across repeated catch-up attempts. Carries the full config env."""
+    try:
+        repo.git.gc("--prune=now")
+    except Exception:
+        pass
+
+
+def _sub_gc(dest: str) -> None:
+    run(["git", *_git_config_argv(), "gc", "--prune=now"], cwd=dest, check=False, capture=True)
+
+
+def _safe_head(repo) -> str:
+    try:
+        return repo.head.commit.hexsha
+    except Exception:
+        return ""
+
+
+def _tracking_ref(repo) -> str | None:
+    """The upstream tracking ref of the current branch (e.g. 'origin/main'), or None if unset
+    (detached HEAD / no upstream). Used as the `git reset --hard` target after a fetch. Both managed
+    repos are single-branch clones with tracking set, so this is always populated in practice."""
+    try:
+        return repo.head.ref.tracking_branch().name
+    except Exception:
+        return None
+
+
+def _sub_head(dest: str) -> str:
+    try:
+        return run(["git", *_git_config_argv(), "rev-parse", "HEAD"],
+                   cwd=dest, check=False, capture=True).stdout.strip()
+    except Exception:
+        return ""
+
+
+def _sub_tracking_ref(dest: str) -> str | None:
+    try:
+        r = run(["git", *_git_config_argv(), "rev-parse", "--abbrev-ref", "@{upstream}"],
+                cwd=dest, check=False, capture=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _emit_updating(before: str, after: str) -> None:
+    """Synthesize the merge-milestone lines (git wrote them to STDOUT, which neither the progress
+    callback nor `_stream` relays as 'important') from the pre/post HEAD, so the dashboard feed
+    shows the pull's outcome."""
+    if after != before and before:
+        info(f"Updating {before[:7]}..{after[:7]}")
+        info("Fast-forward")
+    elif after != before:
+        info(f"Fast-forward to {after[:7]}")
+    else:
+        info("Already up to date.")
 
 
 if _gp is not None:
     class _PullProgress(_gp.RemoteProgress):
-        """Routes git's pull STDERR to the shared `_progress_emitter` sink (in web mode each line
-        becomes a live SSE event) and buffers everything so the retry loop can parse conflicts /
-        index.lock / timeout out of the captured stream, mirroring the old `_stream`.
+        """Routes git's fetch STDERR to the shared `_progress_emitter` sink (in web mode each line
+        becomes a live SSE event) and buffers everything so a fetch failure can be summarized from
+        the full text.
 
         GitPython sends %-style progress lines to `update()` and the remaining STDERR lines
-        (`remote:`, `From`, `error:`, `Aborting`, …) to `line_dropped()` — overriding BOTH keeps
-        fetch-phase progress + errors flowing. NOTE: git writes the merge result (`Updating a..b`,
-        `Fast-forward`, `Already up to date.`) to STDOUT, which GitPython does NOT route here —
-        those are synthesized after the pull returns (see `_pull_gitpython`)."""
+        (`remote:`, `From`, `Aborting`, …) to `line_dropped()`. BUT lines starting with `error:`/
+        `fatal:` are routed by the base class to `self.error_lines` and returned early — they NEVER
+        reach `line_dropped` (and `e.stderr` doesn't reliably carry them either), so without
+        `text` unioning in `error_lines` the failure summary would see only `e.stderr` (often empty)
+        and report "unknown". `_drain_error_lines` forwards those same lines to the live emitter so
+        the dashboard/CLI log shows git's real error instead of bare `POST`/`Aborting` lines."""
 
         def __init__(self, emit):
             super().__init__()
             self._emit = emit
             self.captured: list[str] = []
+            self._emitted_errors: set[str] = set()   # de-dup live emission of error_lines
 
         def update(self, op_code, cur_count, max_count=None, message=""):
             if message:
@@ -609,9 +705,22 @@ if _gp is not None:
                 self.captured.append(line)
                 self._emit(line)
 
+        def _drain_error_lines(self) -> None:
+            """Forward `error_lines` (which the base class hid from `line_dropped`) to the live
+            emitter, so the dashboard/CLI log shows git's real error (`fatal: ...`,
+            `curl 28 Operation too slow`, …) instead of only bare `POST`/`Aborting` lines.
+            Idempotent."""
+            for el in self.error_lines:
+                if el not in self._emitted_errors:
+                    self._emitted_errors.add(el)
+                    self._emit(el)
+
         @property
         def text(self) -> str:
-            return "\n".join(self.captured)
+            # `error_lines` (error:/fatal:) and `other_lines` (non-progress, non-error) are populated
+            # by the base `_parse_progress_line`; union them with `captured` so the full STDERR is
+            # available for failure summarization. (overlap with `captured` is de-duped by `_git_err`.)
+            return "\n".join([*self.error_lines, *self.other_lines, *self.captured])
 
 
 def _pull_gitpython(dest: str, *, fatal: bool, timeout: int) -> None:
@@ -622,113 +731,64 @@ def _pull_gitpython(dest: str, *, fatal: bool, timeout: int) -> None:
     # Capture the SSE sink on this (worker) thread — GitPython's progress callback runs on a
     # background thread where the `using_sink` ContextVar is absent, so we call `out` directly.
     out = active_sink()
-    # Pre-pull HEAD, to synthesize the merge-milestone lines (see below).
+    before = _safe_head(repo)
+    upstream = _tracking_ref(repo)   # 'origin/main' — the ref to reset to after fetching
+
+    # 1) Fetch (commit+tree only for a blobless clone — fast). Streams live via the progress
+    #    callback; kill_after_timeout is the wall-clock cap (replaces the coreutils `timeout`).
+    sink = _PullProgress(_progress_emitter(out))
     try:
-        before = repo.head.commit.hexsha
-    except Exception:
-        before = ""
-    # On a recoverable failure we fix it and retry (max 3 attempts):
-    #  - local changes blocking the ff merge -> remove just those files (remote wins; see helper);
-    #  - a stale index.lock left by a killed git -> remove it.
-    # Untracked files (installed brews, generated pages) are never touched.
-    timed_out = False
-    err_stderr = ""
-    for _ in range(3):
-        sink = _PullProgress(_progress_emitter(out))
-        try:
-            # --no-rebase: force a merge-fast-forward regardless of the host's pull.rebase config
-            # (a rebase would replay local commits and fail differently than the "would be
-            # overwritten by merge" conflicts we recover from below). GitPython supplies --progress
-            # automatically when a progress callback is given; kill_after_timeout replaces the
-            # coreutils `timeout` wall-clock cap.
-            repo.remotes.origin.pull(progress=sink, kill_after_timeout=kill,
-                                     no_rebase=True, ff_only=True)
-            # GitPython's progress callback only sees STDERR; git writes the merge result
-            # (`Updating a..b` / `Fast-forward`, or `Already up to date.`) to STDOUT, which never
-            # reaches it. We're back on the worker thread here (the ContextVar sink IS visible), so
-            # synthesize those lines from the pre/post-pull HEAD via `info` — keeps the dashboard
-            # feed showing the pull's outcome. (File-stat lines `f | 2 +-` are dropped — cosmetic.)
-            try:
-                after = repo.git.rev_parse("HEAD").strip()
-            except Exception:
-                after = before
-            if after != before:
-                info(f"Updating {before[:7]}..{after[:7]}")
-                info("Fast-forward")
-            else:
-                info("Already up to date.")
+        repo.remotes.origin.fetch(progress=sink, kill_after_timeout=kill)
+    except _gp.GitCommandError as e:
+        sink._drain_error_lines()             # surface error:/fatal: lines git hid from line_dropped
+        full = (e.stderr or "") + "\n" + sink.text
+        _gc(repo)
+        _pull_fail(dest, fatal, _classify_pull_err(full, _is_timeout_msg(full)))
+        return
+
+    # 2) Reset --hard to the upstream tip. Force-overwrites stale untracked files (no merge, no
+    #    "would be overwritten" conflict) and advances HEAD; on a blobless clone this lazy-fetches
+    #    the new blobs — the slow part. Stream it live: `reset --hard` emits `Updating files: X%`
+    #    to stderr (not tty-gated, unlike fetch) which `_stream` relays as SSE/CLI lines. (`reset`
+    #    has no `--progress` flag — unknown option — and doesn't need one.) Bounded by `timeout`.
+    if upstream:
+        rc, rst = _stream(_timeout_argv(timeout, ["reset", "--hard", upstream]),
+                          cwd=dest, on_line=_progress_emitter(out))
+        if rc != 0:
+            _gc(repo)
+            _pull_fail(dest, fatal, "timed out" if rc == 124 else _git_err(rst))
             return
-        except _gp.GitCommandError as e:
-            # `e.stderr` carries git's error text (and kill_after_timeout's timeout message);
-            # `sink.text` carries the pre-failure progress/milestone lines a timeout may have
-            # stranded there. Union them so conflict/lock recovery works either way.
-            full = (e.stderr or "") + "\n" + sink.text
-            conflicts = _merge_conflicts(full)
-            if conflicts:                         # remote wins: remove blockers; merge recreates
-                _remove_paths(dest, conflicts)    # them (no blob fetch — unlike checkout -- <f>)
-                continue
-            if "index.lock" in full:              # a killed git left its lock behind
-                (Path(dest) / ".git" / "index.lock").unlink(missing_ok=True)
-                continue
-            err_stderr = e.stderr or ""
-            # kill_after_timeout surfaces as one of two messages depending on GitPython's code
-            # path: "error: process killed because it timed out. kill_after_timeout=N seconds"
-            # (handle_process_output — the path Remote.pull+progress takes) or
-            # "Timeout: the command ... did not complete in N secs." (execute). Detect either.
-            # NOTE: kill_after_timeout only SIGKILLs the parent git, not the fetch child — so on a
-            # stalled NETWORK fetch the cap is a lower bound: the pull surfaces once the remote
-            # drops the connection (git's own low-speed timer or server-side close), not at N secs.
-            if "did not complete in" in full or "kill_after_timeout" in full:
-                timed_out = True
-            break                                 # genuine failure (or timeout) — stop retrying
-    # A killed fetch leaves a partial tmp_pack_* under .git/objects/pack/ (git's pack protocol
-    # can't resume, so the next attempt re-downloads from zero). gc the garbage so it doesn't
-    # accumulate into multi-GB bloat across repeated catch-up attempts. Best-effort. Unlike the old
-    # code this gc now carries the full config env (incl. core.filemode / the http.* hardening).
-    try:
-        repo.git.gc("--prune=now")
-    except Exception:
-        pass
-    why = "timed out" if timed_out else _git_err(err_stderr)
-    msg = f"pull failed in {dest}: {why}"
-    if fatal:
-        die(msg)
-    warn(msg + " — continuing with the local mirror")
+
+    _emit_updating(before, _safe_head(repo))
 
 
 def _pull_subprocess(dest: str, *, fatal: bool, timeout: int) -> None:
-    # The previous (manual subprocess) implementation, kept verbatim as the verified fallback
-    # behind `_PULL_VIA_GITPYTHON`. Config comes from `_git_config_argv()` (same keys as the
-    # GitPython path); the coreutils `timeout` wrapper provides the wall-clock cap.
-    def _argv(args: list[str]) -> list[str]:
-        return (["timeout", str(timeout)] if timeout else []) + \
-               ["git", *_git_config_argv(), *args]
-
-    rc, out = -1, ""
+    # The manual-subprocess implementation of fetch + reset --hard, behind `_PULL_VIA_GITPYTHON` as
+    # the verified fallback. Both phases stream live via `_stream` (byte-exact stdout+stderr merge);
+    # the coreutils `timeout` wrapper provides the wall-clock cap.
     emit = _progress_emitter(active_sink())
-    for _ in range(3):
-        rc, out = _stream(_argv(["pull", "--no-rebase", "--ff-only", "--progress"]),
+    before = _sub_head(dest)
+    upstream = _sub_tracking_ref(dest)
+
+    # 1) fetch
+    rc, out = _stream(_timeout_argv(timeout, ["fetch", "origin", "--progress"]),
+                      cwd=dest, on_line=emit)
+    if rc != 0:
+        _sub_gc(dest)
+        _pull_fail(dest, fatal, _classify_pull_err(out, rc == 124))
+        return
+
+    # 2) reset --hard to the upstream tip (lazy-fetches new blobs on a blobless clone — the slow
+    #    part; its `Updating files: X%` progress streams live via `_stream`).
+    if upstream:
+        rc, out = _stream(_timeout_argv(timeout, ["reset", "--hard", upstream]),
                           cwd=dest, on_line=emit)
-        if rc == 0:
+        if rc != 0:
+            _sub_gc(dest)
+            _pull_fail(dest, fatal, "timed out" if rc == 124 else _git_err(out))
             return
-        conflicts = _merge_conflicts(out)
-        if conflicts:                           # remote wins: remove blockers; merge recreates
-            _remove_paths(dest, conflicts)      # them (no blob fetch — unlike checkout -- <f>)
-            continue
-        if out and "index.lock" in out:         # a killed git left its lock behind
-            (Path(dest) / ".git" / "index.lock").unlink(missing_ok=True)
-            continue
-        break                                   # genuine failure — stop retrying
-    # A `timeout`-killed fetch leaves a partial tmp_pack_* under .git/objects/pack/ (git's pack
-    # protocol can't resume, so the next attempt re-downloads from zero). gc the garbage so it
-    # doesn't accumulate into multi-GB bloat across repeated catch-up attempts. Best-effort.
-    run(["git", *_git_config_argv(), "gc", "--prune=now"],
-        cwd=dest, check=False, capture=True)
-    why = "timed out" if rc == 124 else _git_err(out)
-    msg = f"pull failed in {dest}: {why}"
-    if fatal:
-        die(msg)
-    warn(msg + " — continuing with the local mirror")
+
+    _emit_updating(before, _sub_head(dest))
 
 
 # --------------------------------------------------------------------------- #

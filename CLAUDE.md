@@ -188,17 +188,20 @@ lower-privileged user. The code makes the following assumptions — keep them in
   repo with a **codeload tarball** (cached per-sha under `<dest parent>/.5etools-tarball-cache/`; a
   complete cached download is reused on re-run) plus a **blobless**
   `git clone --filter=blob:none --no-checkout` (tiny — commit+tree only) + `git reset --mixed` to bind
-  them into a real git repo, so `update` stays an incremental `git pull`. (codeload ignores HTTP
-  `Range`, so the tarball **isn't byte-resumable** — a dropped download restarts from 0; robust
+  them into a real git repo, so `update` stays an incremental fetch + `reset --hard` (see `pull()`).
+  (codeload ignores HTTP `Range`, so the tarball **isn't byte-resumable** — a dropped download
+  restarts from 0; robust
   `--retry-all-errors` + a low-speed timeout + the complete-download cache compensate.) `method = "git"` is the
-  legacy path: shallow `--depth 1` single-branch clones with `CLONE_GIT_OPTS` (HTTP/1.1, large
-  `postBuffer`, low-speed timeouts) + retry-the-whole-clone (git's pack can't resume). tar+git is
+  legacy path: shallow `--depth 1` single-branch clones using the shared `_GIT_CONFIG_PAIRS`
+  transport hardening (HTTP/1.1, large `postBuffer`, low-speed timeouts) + retry-the-whole-clone
+  (git's pack can't resume). tar+git is
   GitHub-only (codeload) and **breaks on Git-LFS repos** (archive tarballs hold LFS pointers, not
   content) — use `git` for those / non-GitHub mirrors. Do not switch to full (non-shallow, non-blobless)
   clones. `ensure_repo()` classifies each repo (`_repo_state`: complete / partial / missing) and
   **reuses complete repos** (marker present) and **resumes partial ones**: a partial repo with a
-  still-valid `.git` is re-assembled from the cached tarball + `git pull`ed to catch up (no re-clone,
-  no re-download), while a broken/missing `.git` (stale dir, corrupt HEAD) is wiped and re-bootstrapped.
+  still-valid `.git` is re-assembled from the cached tarball + `pull`ed (fetch + `reset --hard`) to
+  catch up (no re-clone, no re-download), while a broken/missing `.git` (stale dir, corrupt HEAD) is
+  wiped and re-bootstrapped.
   Completion is tracked by a `.git/5etools-bootstrapped` marker written only after a clone fully
   assembles, plus a `partialclonefilter` probe — so a re-clicked Install resumes rather than restarts.
 
@@ -256,8 +259,9 @@ These facts are baked into the code; changing them means re-checking upstream.
   `undefined`, which *enables* the local `homebrew/` loader; the production ZIP sets it to a version
   string, which disables it. `guard_is_deployed()` keeps it `undefined`.
 - **`homebrew/index.json`** has shape `{"readme": [...], "toImport": ["file.json", ...]}`. Brew JSON
-  files placed in `homebrew/` are untracked by the `src` repo, so they survive `git pull`; only
-  `index.json` is tracked (so `update` discards local changes to it before pulling, then regenerates).
+  files placed in `homebrew/` are untracked by the `src` repo, so they survive `pull` (the
+  `git reset --hard` only touches tracked paths); `index.json` is tracked, so the reset discards any
+  local changes to it, and `update`/`brew sync` regenerate it from disk afterward.
 - **Brew dependencies**: a brew's `_meta.dependencies` maps an entity type → list of **source
   abbreviations**, e.g. `{"spell": ["UltSpell", "XPHB"]}`. An abbreviation that appears in
   `sources` is another homebrew (install it, recursively); one that doesn't is an *official* source
@@ -295,16 +299,16 @@ All commands take resolved `cfg` + an open `con`. Dispatch is in `main()`.
 - `install` → `cmd_install`: `ensure_node` → `ensure_repo` (site src + img) → `brew_sync` →
   `guard_is_deployed` → migrate pre-existing brews into `installed` → `write_index` → `build_site` →
   `configure_nginx` → `fix_perms` → symlink `/usr/local/bin/5etools-mgr`. Idempotent.
-- `update [--no-seo]` → `cmd_update`: `brew_sync` → discard `homebrew/index.json` + `git pull` site &
-  img (**fatal** on failure) → `guard_is_deployed` → re-copy every installed brew from the freshly
-  pulled repo (upgrade) → `write_index` → `build_site` → `fix_perms`.
+- `update [--no-seo]` → `cmd_update`: `brew_sync` → `pull` site (**fatal** on failure) & site img
+  (non-fatal — keep the existing mirror on a flaky link) → `guard_is_deployed` → re-copy every
+  installed brew from the freshly pulled repo (upgrade) → `write_index` → `build_site` → `fix_perms`.
 - `brew` (no subcommand) / `brew list` → `interactive_manage`: `brew_sync`, then an
   `InquirerPy.fuzzy(multiselect=True)` picker. Installed brews are sorted to the top and pre-checked;
   the checked set after Enter is the **desired** state. Diff vs. `installed`: checked−installed = install,
   installed−checked = uninstall. Confirm → apply → one `rebuild_sw`. (The apply body is
   `install.apply_brew_changes`, shared with the dashboard's `/brew/apply`.)
 - `brew list --plain [--installed] [filter]` → text list (scriptable / no-TTY).
-- `brew sync` → `brew_sync` (clone-if-missing, pull, reindex).
+- `brew sync` → `brew_sync` (clone-if-missing, pull homebrew + homebrew-img, reindex).
 - `brew search <term>` / `brew info <query>` → read-only queries over `available`.
 - `brew install <q...> [--no-deps] [--no-sw]` → `resolve` each query → `do_install`
   (+`collect_with_deps`) → `write_index` → `fix_perms` → `rebuild_sw`.
@@ -318,9 +322,22 @@ All commands take resolved `cfg` + an open `con`. Dispatch is in `main()`.
 
 ## Key helpers / invariants
 
-- `git(args, ...)` — always prepends `-c safe.directory='*'`. Never call `subprocess` git directly.
-- `pull(dest, fatal=)` — `git pull --ff-only`; non-fatal in `brew_sync` (use existing checkout on
-  failure), fatal in `update` (a broken site pull must stop).
+- Every git op goes through GitPython (`_repo`/`_clone`/`pull`) or the `run()` subprocess wrapper,
+  and inherits `_GIT_CONFIG_PAIRS` — stamped into `os.environ` as `GIT_CONFIG_*` by
+  `_ensure_git_env()` (so even GitPython's internal `git rev-parse` on construction is covered), or
+  passed as `-c key=val` argv via `_git_config_argv()` for raw subprocess calls. The pairs are
+  `safe.directory=*` (operate on www-data-owned repos as root — the "dubious ownership" workaround,
+  which requires command-line scope and must NOT be written to disk), `core.filemode=false` (ignore
+  exec-bit drift), and the `http.*` flaky-link hardening. Never call `subprocess` git directly —
+  you'd skip the stamp.
+- `pull(dest, fatal=)` — `git fetch origin` + `git reset --hard origin/<branch>` (NOT `git pull`).
+  The hard reset force-overwrites stale untracked files (no "would be overwritten by merge"
+  whack-a-mole, which is what broke the multi-GB image repo) and advances HEAD to the fetched tip;
+  on a blobless clone the reset's checkout phase lazy-fetches the new blobs (the slow part, bounded
+  by `timeout`/`[repos].pull_timeout`). Untracked installed brews are preserved (reset --hard touches
+  only tracked paths). Non-fatal in `brew_sync` and for the site img (keep the existing mirror on a
+  flaky link); fatal for the site `src` pull in `update`. `http.lowSpeedTime=300` so a legitimate
+  slow blob-fetch isn't aborted by `curl 28` (the wall-clock `pull_timeout` is the real bound).
 - `run(cmd, ...)` — thin `subprocess.run` wrapper; raises `CalledProcessError` (caught in `main`).
 - `fix_perms()` / `configure_nginx()` / `ensure_node()` — **no-op or warn when not root** (so the tool
   is safe to run unprivileged for read-only commands).
