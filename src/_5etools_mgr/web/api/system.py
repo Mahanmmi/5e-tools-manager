@@ -45,16 +45,24 @@ def _do_install(cfg, con):
 def update():
     cfg = current_app.config["FETOOLS_CFG"]
     data = request.get_json(silent=True) or {}
+    pt = data.get("pull_timeout")
+    # back-compat: an older SPA still sending `long_pull` (and no pull_timeout) maps to the 1h preset.
+    if pt is None and data.get("long_pull"):
+        pt = 3600
+    try:
+        pt = int(pt) if pt is not None else None
+    except (TypeError, ValueError):
+        pt = None
     jid = jobs.submit(cfg, "update", _do_update, {
         "no_seo": bool(data.get("no_seo")),
-        "long_pull": bool(data.get("long_pull")),
+        "pull_timeout": pt,
     })
     return jsonify({"job_id": jid}), 202
 
 
-def _do_update(cfg, con, no_seo=False, long_pull=False):
+def _do_update(cfg, con, no_seo=False, pull_timeout=None):
     from _5etools_mgr.commands import cmd_update
-    cmd_update(cfg, con, Namespace(no_seo=no_seo, long_pull=long_pull))
+    cmd_update(cfg, con, Namespace(no_seo=no_seo, pull_timeout=pull_timeout))
 
 
 @bp.post("/rebuild-sw")

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from _5etools_mgr.output import info, ok, warn, die, _c
-from _5etools_mgr.runtime import (ensure_repo, pull, PULL_TIMEOUT, IMG_PULL_TIMEOUT,
+from _5etools_mgr.runtime import (ensure_repo, pull, pull_timeout_for,
                                  LONG_PULL_TIMEOUT, meta_get, meta_set, repo_head, _sha256, _now)
 from _5etools_mgr.brew import brew_sync, installed_set, available_map, resolve
 from _5etools_mgr.install import (brew_dir, copy_brew, do_install, do_uninstall,
@@ -124,19 +124,23 @@ def cmd_wire(cfg, con, args) -> None:
 
 
 def cmd_update(cfg, con, args) -> None:
-    # --long-pull: widen every pull's timeout to LONG_PULL_TIMEOUT (1h) so far-behind repos can
-    # catch up on a slow link. None keeps each pull's own default (PULL/IMG_PULL_TIMEOUT).
-    long_t = LONG_PULL_TIMEOUT if getattr(args, "long_pull", False) else None
-    brew_sync(cfg, con, pull_timeout=long_t)
+    # `--pull-timeout SECS` overrides the config cap ([repos].pull_timeout) for this run; 0 = no
+    # cap. `--long-pull` is a deprecated alias for --pull-timeout 3600 (1h). Either way `t` is the
+    # single per-pull cap applied to every pull in this update.
+    override = getattr(args, "pull_timeout", None)
+    if override is None and getattr(args, "long_pull", False):
+        override = LONG_PULL_TIMEOUT
+    t = pull_timeout_for(cfg, override)
+    brew_sync(cfg, con, pull_timeout=t)
     sdir = cfg["site"]["dir"]
     info("updating site repo")
-    pull(sdir, timeout=long_t or PULL_TIMEOUT)
+    pull(sdir, timeout=t)
     imgdir = Path(sdir) / "img"
     if (imgdir / ".git").is_dir():
         info("updating site images")
         # Best-effort: the img repo is multi-GB and on a flaky link its fetch can stall for the
         # full window. Don't let that block the update — keep the existing mirror and move on.
-        pull(str(imgdir), fatal=False, timeout=long_t or IMG_PULL_TIMEOUT)
+        pull(str(imgdir), fatal=False, timeout=t)
     guard_is_deployed(cfg)
     # upgrade installed brews to latest upstream
     inst = sorted(installed_set(con))
@@ -164,7 +168,7 @@ def cmd_brew(cfg, con, args) -> None:
         interactive_manage(cfg, con)
         return
     if sub == "sync":
-        brew_sync(cfg, con)
+        brew_sync(cfg, con, pull_timeout=pull_timeout_for(cfg, getattr(args, "pull_timeout", None)))
         return
     brew_sync(cfg, con, pull_repos=False)  # ensure index exists; cheap
     if sub == "list":

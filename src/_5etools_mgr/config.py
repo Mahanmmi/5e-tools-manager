@@ -79,6 +79,12 @@ DEFAULTS: dict = {
         #   or repos that use Git LFS (archive tarballs contain LFS pointers, not content).
         # Both modes still need `git` installed (tar+git uses it for the blobless clone + pulls).
         "method": "tar+git",
+        # Per-pull wall-clock cap (seconds) applied to EVERY `update` / `brew sync` pull. 0 = no
+        # cap (let a stalled pull run until it finishes or fails on its own). The CLI
+        # `--pull-timeout` flag and the dashboard field override this per-run. The install
+        # bootstrap catch-up pull is always unbounded — a first install must finish fetching the
+        # multi-GB image repos, so this cap does NOT apply to it.
+        "pull_timeout": 1800,
     },
 }
 

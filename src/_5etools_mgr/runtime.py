@@ -444,20 +444,27 @@ def _git_err(stderr: str) -> str:
     return " ; ".join(dict.fromkeys(keep))[:500]   # de-dup, preserve order, cap length
 
 
-# Hard wall-clock caps (seconds) bounding an incremental `update` pull, so a stalled fetch on a
-# flaky link fails the pull instead of hanging a dashboard job forever (git's low-speed timer
-# complements but can't replace this — it doesn't cover every stall phase). Source repos are
-# small and get a generous window; image repos are multi-GB and best-effort — if they can't
-# finish in time we keep the existing mirror (images may lag behind). `timeout=0` disables the
-# cap: install's bootstrap downloads are legitimately lengthy and have their own retry, so they
-# stay unbounded.
-# Source repos are small (JSON); image repos are multi-GB, so they get a larger default window.
-PULL_TIMEOUT = 600       # 10 min — homebrew / site source
-IMG_PULL_TIMEOUT = 1800  # 30 min — site-img / homebrew-img (large deltas)
-# Opt-in "long pull" (CLI `--long-pull` / dashboard checkbox): lets a pull run up to an hour so
-# a far-behind repo can catch up on a slow/flaky link (the delta fetch can be large). Routine
-# updates stay bounded; this is for the occasional big catch-up.
-LONG_PULL_TIMEOUT = 3600
+# Per-pull wall-clock cap (seconds). A stalled fetch on a flaky link should fail the pull (and
+# keep the existing mirror) rather than hang a dashboard job forever — git's own low-speed timer
+# complements but can't replace this (it doesn't cover every stall phase). This is a SINGLE cap
+# applied to every `update` / `brew sync` pull; the authoritative value is `[repos].pull_timeout`
+# in config (override per-run via CLI `--pull-timeout` or the dashboard field). 0 = no cap.
+#
+# `PULL_TIMEOUT` is the default for `pull()` and matches the config default; `LONG_PULL_TIMEOUT`
+# is the preset behind the deprecated `--long-pull` flag. The install bootstrap catch-up pull is
+# always unbounded (see `_tar_git_clone`) — a first install must finish fetching the multi-GB
+# image repos, so this cap does NOT apply there.
+PULL_TIMEOUT = 1800       # 30 min — fits the multi-GB image deltas (the slowest pull)
+LONG_PULL_TIMEOUT = 3600  # 1h — `--long-pull` preset for far-behind repos on a slow link
+
+
+def pull_timeout_for(cfg: dict, override: int | None = None) -> int:
+    """The effective per-pull timeout (seconds): `override` (from CLI / dashboard) if given, else
+    `[repos].pull_timeout`. 0 means no cap (unbounded). Used by every recurring update/brew-sync
+    pull; the install bootstrap catch-up pull bypasses this (always unbounded)."""
+    if override is not None:
+        return int(override)
+    return int(cfg.get("repos", {}).get("pull_timeout", PULL_TIMEOUT))
 
 
 def _merge_conflicts(stderr: str) -> list[str]:
@@ -652,9 +659,9 @@ def _pull_gitpython(dest: str, *, fatal: bool, timeout: int) -> None:
                 info("Already up to date.")
             return
         except _gp.GitCommandError as e:
-            # `e.stderr` carries git's error text (and kill_after_timeout's "did not complete in N
-            # secs." message); `sink.text` carries the pre-failure progress/milestone lines a
-            # timeout may have stranded there. Union them so conflict/lock recovery works either way.
+            # `e.stderr` carries git's error text (and kill_after_timeout's timeout message);
+            # `sink.text` carries the pre-failure progress/milestone lines a timeout may have
+            # stranded there. Union them so conflict/lock recovery works either way.
             full = (e.stderr or "") + "\n" + sink.text
             conflicts = _merge_conflicts(full)
             if conflicts:                         # remote wins: remove blockers; merge recreates
@@ -664,7 +671,14 @@ def _pull_gitpython(dest: str, *, fatal: bool, timeout: int) -> None:
                 (Path(dest) / ".git" / "index.lock").unlink(missing_ok=True)
                 continue
             err_stderr = e.stderr or ""
-            if "did not complete in" in err_stderr:   # kill_after_timeout's message
+            # kill_after_timeout surfaces as one of two messages depending on GitPython's code
+            # path: "error: process killed because it timed out. kill_after_timeout=N seconds"
+            # (handle_process_output — the path Remote.pull+progress takes) or
+            # "Timeout: the command ... did not complete in N secs." (execute). Detect either.
+            # NOTE: kill_after_timeout only SIGKILLs the parent git, not the fetch child — so on a
+            # stalled NETWORK fetch the cap is a lower bound: the pull surfaces once the remote
+            # drops the connection (git's own low-speed timer or server-side close), not at N secs.
+            if "did not complete in" in full or "kill_after_timeout" in full:
                 timed_out = True
             break                                 # genuine failure (or timeout) — stop retrying
     # A killed fetch leaves a partial tmp_pack_* under .git/objects/pack/ (git's pack protocol
