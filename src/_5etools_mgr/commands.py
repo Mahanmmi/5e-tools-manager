@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from _5etools_mgr.output import info, ok, warn, die, _c
-from _5etools_mgr.runtime import (ensure_repo, git, pull, PULL_TIMEOUT, IMG_PULL_TIMEOUT,
+from _5etools_mgr.runtime import (ensure_repo, pull, PULL_TIMEOUT, IMG_PULL_TIMEOUT,
                                  LONG_PULL_TIMEOUT, meta_get, meta_set, repo_head, _sha256, _now)
 from _5etools_mgr.brew import brew_sync, installed_set, available_map, resolve
 from _5etools_mgr.install import (brew_dir, copy_brew, do_install, do_uninstall,
