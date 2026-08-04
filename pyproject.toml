@@ -8,8 +8,11 @@ version = "1.2.3"
 requires-python = ">=3.11"
 # All pure-Python, bundled by shiv into the zipapp — no pip/pypi at runtime.
 # Flask+gunicorn power `5etools-mgr serve` (the dashboard API + SPA); itsdangerous signs
-# the session cookie (pinned explicitly though Flask pulls it transitively).
-dependencies = ["InquirerPy>=0.3.4", "Flask>=3.0", "gunicorn>=21.2", "itsdangerous>=2.1"]
+# the session cookie (pinned explicitly though Flask pulls it transitively). GitPython wraps the
+# git CLI for the repo clone/pull/bootstrap in runtime.py (pure-Python; the host still needs the
+# `git` binary, which the Dockerfile runtime stage installs).
+dependencies = ["InquirerPy>=0.3.4", "Flask>=3.0", "gunicorn>=21.2", "itsdangerous>=2.1",
+                "GitPython>=3.1"]
 
 # Lets `pip install -e .` expose a `5etools-mgr` command in a dev venv. shiv bundles
 # the package directly via the entry point in build.py, so this table is optional for the

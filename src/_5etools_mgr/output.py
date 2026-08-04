@@ -88,3 +88,14 @@ def using_sink(fn: Callable[[str, str], None]):
         yield
     finally:
         _SINK.reset(token)
+
+
+def active_sink() -> Callable[[str, str], None] | None:
+    """The progress sink set by `using_sink` (or None if none is active).
+
+    Capture this once on the thread where `using_sink` is in effect and call it directly when
+    emitting from a thread that didn't inherit the ContextVar: GitPython runs its progress
+    callback on a background reader thread, where the `_SINK` ContextVar (set on the job-worker
+    thread) is absent, so `info()` there would print instead of reaching the SSE sink.
+    """
+    return _SINK.get()

@@ -6,13 +6,19 @@ import JobConsole from '../components/JobConsole.vue'
 const jobId = ref<string | null>(null)
 const busy = ref(false)
 const last = ref('')
-const longPull = ref(false)
+// Per-pull timeout for Update: '' = config default ([repos].pull_timeout); a number overrides it
+// (seconds); checking "no limit" sends 0 (no cap). The install bootstrap pull is always unbounded.
+const pullTimeout = ref('')
+const noLimit = ref(false)
 
 async function run(kind: 'install' | 'update' | 'rebuild-sw') {
   if (busy.value) return
   busy.value = true
   last.value = kind
-  const body = kind === 'update' ? { no_seo: false, long_pull: longPull.value } : undefined
+  const pull_timeout = kind === 'update'
+    ? (noLimit.value ? 0 : pullTimeout.value === '' ? null : Number(pullTimeout.value))
+    : undefined
+  const body = kind === 'update' ? { no_seo: false, pull_timeout } : undefined
   const r = await post(`/${kind}`, body)
   jobId.value = r.job_id
 }
@@ -27,7 +33,7 @@ function onDone() {
     Install from scratch, pull upstream updates, or rebuild the service worker. These run as
     background jobs — watch the console for live progress.
   </p>
-  <div class="flex flex-wrap gap-3">
+  <div class="flex flex-wrap items-center gap-3">
     <button
       :disabled="busy"
       class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
@@ -39,11 +45,26 @@ function onDone() {
       @click="run('update')"
     >Update</button>
     <label
-      class="flex select-none items-center gap-2 text-xs text-slate-400"
-      title="Widen pull timeouts to 1h so far-behind repos can catch up on a slow link"
+      class="flex select-none items-center gap-1 text-xs text-slate-400"
+      title="Per-pull timeout in seconds (overrides [repos].pull_timeout). Blank = config default; 0 = no cap."
     >
-      <input type="checkbox" v-model="longPull" class="accent-blue-500" />
-      long pull (1h)
+      pull timeout
+      <input
+        type="number"
+        min="0"
+        :disabled="noLimit"
+        v-model="pullTimeout"
+        placeholder="default"
+        class="w-20 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 disabled:opacity-40"
+      />
+      s
+    </label>
+    <label
+      class="flex select-none items-center gap-2 text-xs text-slate-400"
+      title="No pull timeout — let a stalled pull run until it finishes or fails on its own"
+    >
+      <input type="checkbox" v-model="noLimit" class="accent-blue-500" />
+      no limit
     </label>
     <button
       :disabled="busy"

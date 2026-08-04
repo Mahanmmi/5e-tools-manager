@@ -51,6 +51,11 @@ db = ""
 #                      # non-GitHub mirrors, or any repo that uses Git LFS (archive tarballs
 #                      # contain LFS pointers, not the real content). Both modes need `git`.
 method = "tar+git"
+# Per-pull wall-clock cap (seconds) for `update` / `brew sync` pulls. 0 = no cap (let a stalled
+# pull run until it finishes or fails). CLI `--pull-timeout` / the dashboard field override this
+# per-run. The install bootstrap catch-up pull is always unbounded (a first install must finish
+# fetching the multi-GB image repos). 1800 (30 min) fits the large image deltas.
+# pull_timeout = 1800
 
 [dashboard]
 # Web management dashboard (`5etools-mgr serve`): Flask API at /mgr-api, Vue SPA at /mgr-dash,

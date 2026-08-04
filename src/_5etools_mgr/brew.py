@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from _5etools_mgr.output import info, ok, warn, die
-from _5etools_mgr.runtime import (ensure_repo, pull, IMG_PULL_TIMEOUT,
+from _5etools_mgr.runtime import (ensure_repo, pull, pull_timeout_for,
                                   meta_set, repo_head, _now)
 
 
@@ -19,12 +19,11 @@ def brew_sync(cfg: dict, con: sqlite3.Connection, *, pull_repos: bool = True,
         fresh_img = ensure_repo(cfg["homebrew"]["img_repo"], cfg["homebrew"]["img_dir"], cfg["homebrew"]["img_branch"], method=cfg["repos"]["method"])
     if pull_repos and not fresh_repo:  # a fresh clone is already at HEAD
         info("pulling homebrew repo")
-        # homebrew source carries a ~4 GB _img/ (image-heavy), so it gets the image-pull window.
-        pull(repo_dir, fatal=False, timeout=pull_timeout or IMG_PULL_TIMEOUT)
+        pull(repo_dir, fatal=False, timeout=pull_timeout_for(cfg, pull_timeout))
     if (pull_repos and cfg["images"]["mode"] == "mirror" and not fresh_img
             and Path(cfg["homebrew"]["img_dir"], ".git").is_dir()):
         info("pulling homebrew-img repo")
-        pull(cfg["homebrew"]["img_dir"], fatal=False, timeout=pull_timeout or IMG_PULL_TIMEOUT)
+        pull(cfg["homebrew"]["img_dir"], fatal=False, timeout=pull_timeout_for(cfg, pull_timeout))
     _reindex(repo_dir, con)
     meta_set(con, "repo_commit", repo_head(repo_dir))
     meta_set(con, "synced_at", _now())

@@ -22,8 +22,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     up = sub.add_parser("update", help="pull repos, upgrade brews, rebuild site + service worker")
     up.add_argument("--no-seo", action="store_true", help="skip SEO page generation")
+    up.add_argument("--pull-timeout", type=int, default=None, metavar="SECS",
+                    help="per-pull timeout in seconds (overrides [repos].pull_timeout; 0 = no cap)")
     up.add_argument("--long-pull", action="store_true",
-                    help="allow pulls up to 1h (catch up far-behind repos on a slow/flaky link)")
+                    help="(deprecated, use --pull-timeout) alias for --pull-timeout 3600 (1h)")
 
     b = sub.add_parser("brew", help="manage homebrew (interactive by default)")
     bs = b.add_subparsers(dest="brew_cmd")
@@ -31,7 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
     bl.add_argument("--plain", action="store_true")
     bl.add_argument("--installed", action="store_true")
     bl.add_argument("filter", nargs="?")
-    bs.add_parser("sync", help="refresh local homebrew clone + index")
+    bsyc = bs.add_parser("sync", help="refresh local homebrew clone + index")
+    bsyc.add_argument("--pull-timeout", type=int, default=None, metavar="SECS",
+                      help="per-pull timeout in seconds (overrides [repos].pull_timeout; 0 = no cap)")
     se = bs.add_parser("search"); se.add_argument("term")
     bi = bs.add_parser("info"); bi.add_argument("query")
     ins = bs.add_parser("install"); ins.add_argument("queries", nargs="+")
