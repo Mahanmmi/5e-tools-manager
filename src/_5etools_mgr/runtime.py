@@ -662,6 +662,17 @@ def _sub_tracking_ref(dest: str) -> str | None:
     return None
 
 
+def _sub_rev_parse(dest: str, ref: str) -> str:
+    """Full sha for `ref` (or '' if unresolvable). Only commit objects are needed to resolve a
+    ref, and those are always present after a fetch — so this never lazy-fetches blobs. Safe to
+    use to decide whether an upcoming `reset --hard` will move HEAD."""
+    try:
+        return run(["git", *_git_config_argv(), "rev-parse", ref],
+                   cwd=dest, check=False, capture=True).stdout.strip()
+    except Exception:
+        return ""
+
+
 def _emit_updating(before: str, after: str) -> None:
     """Synthesize the merge-milestone lines (git wrote them to STDOUT, which neither the progress
     callback nor `_stream` relays as 'important') from the pre/post HEAD, so the dashboard feed
@@ -673,6 +684,31 @@ def _emit_updating(before: str, after: str) -> None:
         info(f"Fast-forward to {after[:7]}")
     else:
         info("Already up to date.")
+
+
+def _explain_reset(*, dest: str, before: str, upstream: str | None) -> None:
+    """Emit a one-line label for the upcoming `git reset --hard <upstream>`, so the slow
+    blob-fetch phase isn't mistaken for a pointless download.
+
+    A manual `git pull` reports "Already up to date" the moment HEAD matches the upstream tip —
+    and `reset --hard` moves HEAD *before* checking out the working tree — so a user who runs
+    `git pull` while (or after) the tool fetches blobs sees "up to date" even though data is
+    still downloading. This line makes that phase legible in the CLI log and the dashboard SSE
+    feed. Paired with `_emit_updating`, which summarizes the outcome *after* the reset.
+
+    Only emits when the reset will actually move HEAD (new upstream commits): on a blobless
+    clone that checkout lazy-fetches the new file blobs (the large download); otherwise it's a
+    local apply. A no-op reset (already at tip, complete tree) stays silent and lets
+    `Already up to date.` have the last word — so we never cry wolf."""
+    if not upstream or not before:
+        return
+    after = _sub_rev_parse(dest, upstream)
+    if not after or after == before:
+        return
+    if _has_partialclonefilter(Path(dest)):
+        info("fetching new file blobs for the updated tree — the slow download on a blobless clone")
+    else:
+        info("applying new commits to the working tree")
 
 
 if _gp is not None:
@@ -751,6 +787,7 @@ def _pull_gitpython(dest: str, *, fatal: bool, timeout: int) -> None:
     #    the new blobs — the slow part. Stream it live: `reset --hard` emits `Updating files: X%`
     #    to stderr (not tty-gated, unlike fetch) which `_stream` relays as SSE/CLI lines. (`reset`
     #    has no `--progress` flag — unknown option — and doesn't need one.) Bounded by `timeout`.
+    _explain_reset(dest=dest, before=before, upstream=upstream)
     if upstream:
         rc, rst = _stream(_timeout_argv(timeout, ["reset", "--hard", upstream]),
                           cwd=dest, on_line=_progress_emitter(out))
@@ -780,6 +817,7 @@ def _pull_subprocess(dest: str, *, fatal: bool, timeout: int) -> None:
 
     # 2) reset --hard to the upstream tip (lazy-fetches new blobs on a blobless clone — the slow
     #    part; its `Updating files: X%` progress streams live via `_stream`).
+    _explain_reset(dest=dest, before=before, upstream=upstream)
     if upstream:
         rc, out = _stream(_timeout_argv(timeout, ["reset", "--hard", upstream]),
                           cwd=dest, on_line=emit)
