@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -484,25 +485,42 @@ def pull_timeout_for(cfg: dict, override: int | None = None) -> int:
     return int(cfg.get("repos", {}).get("pull_timeout", PULL_TIMEOUT))
 
 
-def _stream(cmd: list[str], cwd: str | Path | None, on_line) -> tuple[int, str]:
+def _stream(cmd: list[str], cwd: str | Path | None, on_line, *,
+            heartbeat=None, heartbeat_interval: float = 5.0) -> tuple[int, str]:
     """Run `cmd`, streaming merged stdout+stderr to `on_line` as produced — split on \\r OR \\n so
     git's in-place `Receiving objects: X%` updates (\\r-terminated) arrive live, not just the
-    \\n phase ends. Returns (returncode, full_output). Low-latency via BufferedReader.read1 (no
-    os/fileno). The coreutils `timeout` wrapper relays git's output, so streaming still works
-    under a bounded pull, and a timeout-kill closes the pipe -> read1 hits EOF -> loop ends."""
-    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    \\n phase ends. Returns (returncode, full_output). Reads the pipe with `select`+`os.read` on an
+    UNBUFFERED stream (bufsize=0) so the read can be time-bounded — without that, Python's
+    BufferedReader would hide buffered bytes from `select` and stall. The coreutils `timeout`
+    wrapper relays git's output, so streaming still works under a bounded pull, and a timeout-kill
+    closes the pipe -> os.read hits EOF -> loop ends.
+
+    `heartbeat` (a no-arg callable) fires once per `heartbeat_interval` of SILENCE — i.e. when git
+    emits nothing for that long. The blobless `reset --hard` fetches its new blobs with zero stderr
+    output (git emits no progress for the on-demand fetch), so without a heartbeat the feed would go
+    dark for the entire (sometimes minutes-long) download; the heartbeat (see `_download_heartbeat`)
+    reports elapsed time so it's clearly alive, not hung. No `heartbeat` => a plain blocking read,
+    byte-identical to the original behavior."""
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, bufsize=0)
+    fd = proc.stdout.fileno()
     out: list[bytes] = []
     buf = ""
     try:
         while True:
-            chunk = proc.stdout.read1(4096)
-            if not chunk:
-                break
-            out.append(chunk)
-            buf += chunk.decode("utf-8", "replace")
-            *segs, buf = re.split(r"[\r\n]", buf)
-            for s in segs:
-                on_line(s)
+            ready, _, _ = select.select([fd], [], [],
+                                        heartbeat_interval if heartbeat else None)
+            if ready:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                out.append(chunk)
+                buf += chunk.decode("utf-8", "replace")
+                *segs, buf = re.split(r"[\r\n]", buf)
+                for s in segs:
+                    on_line(s)
+            elif heartbeat:
+                heartbeat()
     finally:
         proc.stdout.close()
         rc = proc.wait()
@@ -540,6 +558,61 @@ def _progress_emitter(sink=None):
     return _emit
 
 
+# Checkout-progress line emitted by `reset --hard` once the needed blobs are in place and it writes
+# them to the working tree:
+#   "Updating files:  12% (29/236)"          (intermediate; \r-terminated, already split by `_stream`)
+#   "Updating files: 100% (236/236), done."   (final)
+# IMPORTANT: on a blobless clone this is the LOCAL write, NOT the network fetch — git emits nothing
+# while it lazy-fetches the blobs (see `_download_heartbeat` for that dark phase). When the working
+# tree is empty (a fresh install's catch-up) this counter spans the whole fetch+write and so reads as
+# real download progress; when the tree is already populated it BURSTS at the end, after the silent
+# fetch. `total` is the count of paths being written. Git omits it entirely for small diffs (its own
+# threshold). "Checking out files:" is the pre-2.40 wording.
+_BLOB_COUNTER_RE = re.compile(r"(?:Updating|Checking out) files:\s*(\d+)%\s*\((\d+)/(\d+)\)")
+# Min seconds between two counter emissions; the first sighting and the final 100% always emit.
+_BLOB_COUNTER_INTERVAL = 1.0
+
+
+def _checkout_counter(base, sink=None):
+    """`on_line` for the `reset --hard` phase: turns git's raw `Updating files: X% (Y/Z)` spam
+    (~one line per percent) into a throttled `writing files: Y/Z (X%)` counter and suppresses the
+    raw line so it isn't relayed twice. Non-matching lines (errors, `HEAD is now at`, `remote:`, …)
+    pass through to `base` (`_progress_emitter`) unchanged.
+
+    Labeled "writing files" (not "fetching") because on a blobless clone this is the working-tree
+    WRITE that follows the silent blob fetch — the actual download has no per-file progress from
+    git, so it's covered separately by `_download_heartbeat` to avoid implying this counter tracks
+    the network download. `sink` is the captured SSE sink (or None for CLI); emitted to directly,
+    mirroring `_progress_emitter` rather than via `info()` (the reset runs through `_stream` on the
+    worker thread, so `info()` would also work — the explicit-sink style keeps both pull paths
+    uniform)."""
+    state = {"last_t": 0.0, "last_cur": -1, "last_msg": ""}
+
+    def _push(msg: str) -> None:
+        if sink is not None:
+            sink("info", msg)
+        else:
+            info(msg)
+
+    def _emit(line: str) -> None:
+        m = _BLOB_COUNTER_RE.search(line)
+        if not m:
+            base(line)                 # not checkout progress — relay to the throttled base
+            return
+        cur, total = int(m.group(2)), int(m.group(3))
+        now = time.monotonic()
+        due = cur >= total or state["last_cur"] < 0 or now - state["last_t"] >= _BLOB_COUNTER_INTERVAL
+        if due:
+            msg = f"writing files: {cur}/{total} ({m.group(1)}%)"
+            if msg != state["last_msg"]:   # git redraws the final twice ("…", "…, done.")
+                _push(msg)
+                state["last_msg"] = msg
+                state["last_t"] = now
+        state["last_cur"] = cur
+
+    return _emit
+
+
 def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
     """Remote-authoritative update: `git fetch origin` then `git reset --hard origin/<branch>`.
 
@@ -567,8 +640,10 @@ def pull(dest: str, *, fatal: bool = True, timeout: int = PULL_TIMEOUT) -> None:
 # fetch + reset --hard, in two implementations behind `_PULL_VIA_GITPYTHON`. The GitPython path
 # uses `Remote.fetch(progress=...)` (fetch-phase stderr streams live to the dashboard SSE feed via a
 # `RemoteProgress` sink) plus `kill_after_timeout` (the wall-clock cap); the reset is streamed
-# through `_stream` so its `Updating files: X%` checkout phase (the slow blob-fetch on a blobless
-# clone) flows live too. The exact subprocess implementation is retained as `_pull_subprocess`:
+# through `_stream` so its `Updating files: X% (Y/Z)` checkout phase (the slow blob-fetch on a
+# blobless clone) flows live too — `_checkout_counter` rewrites it into a throttled
+# `fetching blobs: Y/Z files` counter. The exact subprocess implementation is retained as
+# `_pull_subprocess`:
 # flip `_PULL_VIA_GITPYTHON` to False to fall back to the manual streamer (byte-exact stdout+stderr
 # merge) if the GitPython feed ever looks wrong in production.
 _PULL_VIA_GITPYTHON = True
@@ -686,7 +761,57 @@ def _emit_updating(before: str, after: str) -> None:
         info("Already up to date.")
 
 
-def _explain_reset(*, dest: str, before: str, upstream: str | None) -> None:
+def _changed_blob_count(dest: str, before: str, upstream: str) -> int | None:
+    """How many NEW file blobs `git reset --hard <upstream>` (from `before`) will need on a
+    blobless clone — a pure tree walk via `diff-tree --raw`, so it resolves SHAs from tree entries
+    and NEVER lazy-fetches blob content. Sizes the download-progress header / heartbeat.
+
+    None if it can't be determined. The count is an upper bound — a few SHAs may already be
+    present (e.g. carried in by an earlier brew) — but close enough to set expectations, and git's
+    `Updating files: Y/Z` confirms the real total once the blobs land."""
+    if not before or not upstream:
+        return None
+    r = run(["git", *_git_config_argv(), "diff-tree", "-r", "--no-renames", "--raw", before, upstream],
+            cwd=dest, check=False, capture=True)
+    if r.returncode != 0:
+        return None
+    n = 0
+    for ln in r.stdout.splitlines():
+        p = ln.split()
+        # ":mode mode <src-sha> <dst-sha> <status>\tpath" — dst-sha all-zeros = deleted (no blob to
+        # fetch). NB: a real SHA can legitimately START with hex '0' (e.g. 068b…, 0051…), so the
+        # guard is "all zeros" (strip('0') == ''), not startswith('0').
+        if len(p) >= 5 and p[3].strip("0") != "":
+            n += 1
+    return n
+
+
+def _download_heartbeat(count: int | None, sink=None):
+    """A `_stream` heartbeat for the dark phase of a blobless `reset --hard`: git emits NOTHING
+    while it lazy-fetches the new blobs over the network (no `--progress`, pty, `--no-filter`, or
+    per-SHA fetch surfaces it — verified), so without this the feed goes silent for the entire
+    (sometimes minutes-long) download. Fires once per `_stream` heartbeat-interval of silence,
+    reporting elapsed time so the user can tell it's alive, not hung.
+
+    `count` (from `_changed_blob_count`) sizes it; None if unknown. `sink` is the captured SSE sink
+    (or None for CLI) — emitted to directly, mirroring `_progress_emitter` (the heartbeat runs from
+    `_stream` on the worker thread where the ContextVar is set, so `info()` would also work; the
+    explicit-sink style keeps the pull paths uniform)."""
+    start = time.monotonic()
+
+    def _beat() -> None:
+        elapsed = int(time.monotonic() - start)
+        msg = (f"fetching {count} file blobs… {elapsed}s elapsed"
+               if count else f"fetching file blobs… {elapsed}s elapsed")
+        if sink is not None:
+            sink("info", msg)
+        else:
+            info(msg)
+    return _beat
+
+
+def _explain_reset(*, dest: str, before: str, upstream: str | None,
+                   count: int | None = None) -> None:
     """Emit a one-line label for the upcoming `git reset --hard <upstream>`, so the slow
     blob-fetch phase isn't mistaken for a pointless download.
 
@@ -696,9 +821,9 @@ def _explain_reset(*, dest: str, before: str, upstream: str | None) -> None:
     still downloading. This line makes that phase legible in the CLI log and the dashboard SSE
     feed. Paired with `_emit_updating`, which summarizes the outcome *after* the reset.
 
-    Only emits when the reset will actually move HEAD (new upstream commits): on a blobless
-    clone that checkout lazy-fetches the new file blobs (the large download); otherwise it's a
-    local apply. A no-op reset (already at tip, complete tree) stays silent and lets
+    Only emits when the reset will actually move HEAD (new upstream commits): on a blobless clone
+    that fetches the new file blobs over the network (the large download — `count`, if known,
+    sizes it); otherwise it's a local apply. A no-op reset (already at tip) stays silent and lets
     `Already up to date.` have the last word — so we never cry wolf."""
     if not upstream or not before:
         return
@@ -706,7 +831,10 @@ def _explain_reset(*, dest: str, before: str, upstream: str | None) -> None:
     if not after or after == before:
         return
     if _has_partialclonefilter(Path(dest)):
-        info("fetching new file blobs for the updated tree — the slow download on a blobless clone")
+        if count:
+            info(f"fetching {count} file blobs for the updated tree — the slow download on a blobless clone")
+        else:
+            info("fetching new file blobs for the updated tree — the slow download on a blobless clone")
     else:
         info("applying new commits to the working tree")
 
@@ -784,13 +912,18 @@ def _pull_gitpython(dest: str, *, fatal: bool, timeout: int) -> None:
 
     # 2) Reset --hard to the upstream tip. Force-overwrites stale untracked files (no merge, no
     #    "would be overwritten" conflict) and advances HEAD; on a blobless clone this lazy-fetches
-    #    the new blobs — the slow part. Stream it live: `reset --hard` emits `Updating files: X%`
-    #    to stderr (not tty-gated, unlike fetch) which `_stream` relays as SSE/CLI lines. (`reset`
-    #    has no `--progress` flag — unknown option — and doesn't need one.) Bounded by `timeout`.
-    _explain_reset(dest=dest, before=before, upstream=upstream)
+    #    the new blobs over the network — the slow part. git emits NO progress for that on-demand
+    #    fetch (verified: pipe/pty/--no-filter/per-SHA fetch all silent), so `_download_heartbeat`
+    #    keeps the feed alive during it; once the blobs land, `Updating files: X% (Y/Z)` (the
+    #    working-tree write) streams and `_checkout_counter` relays it as a throttled
+    #    `writing files: Y/Z` counter (the raw per-percent spam is suppressed). Bounded by `timeout`.
+    partial = _has_partialclonefilter(Path(dest))
+    count = _changed_blob_count(dest, before, upstream) if partial and upstream else None
+    _explain_reset(dest=dest, before=before, upstream=upstream, count=count)
     if upstream:
         rc, rst = _stream(_timeout_argv(timeout, ["reset", "--hard", upstream]),
-                          cwd=dest, on_line=_progress_emitter(out))
+                          cwd=dest, on_line=_checkout_counter(_progress_emitter(out), out),
+                          heartbeat=_download_heartbeat(count, out) if partial else None)
         if rc != 0:
             _gc(repo)
             _pull_fail(dest, fatal, "timed out" if rc == 124 else _git_err(rst))
@@ -803,7 +936,8 @@ def _pull_subprocess(dest: str, *, fatal: bool, timeout: int) -> None:
     # The manual-subprocess implementation of fetch + reset --hard, behind `_PULL_VIA_GITPYTHON` as
     # the verified fallback. Both phases stream live via `_stream` (byte-exact stdout+stderr merge);
     # the coreutils `timeout` wrapper provides the wall-clock cap.
-    emit = _progress_emitter(active_sink())
+    sink = active_sink()
+    emit = _progress_emitter(sink)
     before = _sub_head(dest)
     upstream = _sub_tracking_ref(dest)
 
@@ -816,11 +950,16 @@ def _pull_subprocess(dest: str, *, fatal: bool, timeout: int) -> None:
         return
 
     # 2) reset --hard to the upstream tip (lazy-fetches new blobs on a blobless clone — the slow
-    #    part; its `Updating files: X%` progress streams live via `_stream`).
-    _explain_reset(dest=dest, before=before, upstream=upstream)
+    #    part; git emits no progress for that fetch, so `_download_heartbeat` keeps the feed alive;
+    #    the post-fetch `Updating files: X% (Y/Z)` write streams and is reformatted into a throttled
+    #    `writing files: Y/Z` counter by `_checkout_counter`).
+    partial = _has_partialclonefilter(Path(dest))
+    count = _changed_blob_count(dest, before, upstream) if partial and upstream else None
+    _explain_reset(dest=dest, before=before, upstream=upstream, count=count)
     if upstream:
         rc, out = _stream(_timeout_argv(timeout, ["reset", "--hard", upstream]),
-                          cwd=dest, on_line=emit)
+                          cwd=dest, on_line=_checkout_counter(emit, sink),
+                          heartbeat=_download_heartbeat(count, sink) if partial else None)
         if rc != 0:
             _sub_gc(dest)
             _pull_fail(dest, fatal, "timed out" if rc == 124 else _git_err(out))
