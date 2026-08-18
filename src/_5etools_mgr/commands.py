@@ -11,7 +11,7 @@ from _5etools_mgr.runtime import (ensure_repo, pull, pull_timeout_for,
                                  LONG_PULL_TIMEOUT, meta_get, meta_set, repo_head, _sha256, _now)
 from _5etools_mgr.brew import brew_sync, installed_set, available_map, resolve
 from _5etools_mgr.install import (brew_dir, copy_brew, do_install, do_uninstall,
-                                 write_index, apply_brew_changes)
+                                 write_index, apply_brew_changes, reapply_installed)
 from _5etools_mgr.system import (guard_is_deployed, build_site, configure_nginx,
                                 fix_perms, rebuild_sw, node_major, ensure_node)
 
@@ -227,6 +227,10 @@ def cmd_brew(cfg, con, args) -> None:
         if done and not args.no_sw:
             rebuild_sw(cfg)
         ok("uninstalled: " + (", ".join(done) if done else "(nothing)"))
+        return
+    if sub == "reapply":
+        done = reapply_installed(cfg, con, rebuild=not args.no_sw)
+        ok("re-applied: " + (", ".join(done) if done else "(nothing)"))
         return
 
 

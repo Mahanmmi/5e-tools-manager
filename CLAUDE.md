@@ -314,6 +314,11 @@ All commands take resolved `cfg` + an open `con`. Dispatch is in `main()`.
   (+`collect_with_deps`) → `write_index` → `fix_perms` → `rebuild_sw`.
 - `brew uninstall <q...> [--force] [--no-sw]` → `do_uninstall` refuses to remove a brew still required
   by another installed brew unless `--force`.
+- `brew reapply [--no-sw]` → `reapply_installed` re-copies every installed brew from the homebrew
+  clone with the **current** rewrite rules (no repo pulls, no site build). Heals deployed brew files
+  after a rewrite-logic change (e.g. the 2026-08 `refs/heads/` URL-shape fix left mangled
+  `/hb-img/heads/...` paths in already-deployed JSONs). Also on the dashboard: `POST /brew/reapply`
+  + a "Re-apply installed" button on the Brews page.
 - `rebuild-sw`, `status`, `config` → as named (`status`/`config` also feed the dashboard via
   `gather_status`; `status`/`config`/`brew list|search|info` are synchronous GETs, the rest are jobs).
 - `serve [--host --port --threads]` → `cmd_serve`: `bootstrap_auth` then run gunicorn (the dashboard).

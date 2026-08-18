@@ -38,6 +38,8 @@ const changed = computed(() => {
   }
 })
 
+const installedCount = computed(() => brews.value.filter((b) => b.installed).length)
+
 async function load() {
   loading.value = true
   err.value = ''
@@ -64,6 +66,12 @@ async function sync() {
   if (busy.value) return
   busy.value = true
   jobId.value = (await post('/brew/sync')).job_id
+}
+
+async function reapply() {
+  if (busy.value) return
+  busy.value = true
+  jobId.value = (await post('/brew/reapply', { rebuild_sw: true })).job_id
 }
 
 async function apply() {
@@ -102,6 +110,12 @@ function isSelected(f: string) {
       class="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50"
       @click="sync"
     >Sync index</button>
+    <button
+      :disabled="busy || !installedCount"
+      :title="'Re-copy all ' + installedCount + ' installed brews from the clone with the current rewrite rules (heals broken image URLs after an upgrade; no repo pulls, no site rebuild)'"
+      class="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+      @click="reapply"
+    >Re-apply installed</button>
     <button
       :disabled="busy || (!changed.install.length && !changed.uninstall.length)"
       class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"

@@ -133,3 +133,28 @@ def apply_brew_changes(cfg, con, *, to_install: list[str], to_uninstall: list[st
     if rebuild:
         rebuild_sw(cfg)
     return {"installed": installed, "uninstalled": uninstalled}
+
+
+def reapply_installed(cfg, con, *, rebuild: bool = True) -> list[str]:
+    """Re-copy every installed brew from the homebrew clone with the CURRENT rewrite rules.
+
+    Heals the deployed files after a rewrite-logic change (e.g. a new upstream URL shape the
+    old regex mangled) without a full `update` — no repo pulls, no site build, just the
+    copy + index + service-worker refresh. Brews no longer upstream are kept as-is (same
+    tolerance as `update`). Shared by `brew reapply` (CLI) and `/brew/reapply` (dashboard).
+    """
+    inst = sorted(installed_set(con))
+    if not inst:
+        info("no installed brews — nothing to re-apply")
+        return []
+    avail = available_map(con)
+    targets = [fn for fn in inst if fn in avail]
+    for fn in inst:
+        if fn not in avail:
+            warn(f"installed brew '{fn}' no longer upstream — keeping existing copy")
+    if not targets:
+        warn("none of the installed brews are in the index — nothing to re-apply")
+        return []
+    info(f"re-applying {len(targets)} installed brews")
+    done = apply_brew_changes(cfg, con, to_install=targets, to_uninstall=[], rebuild=rebuild)
+    return done["installed"]

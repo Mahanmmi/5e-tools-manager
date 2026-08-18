@@ -7,7 +7,7 @@ import json
 from flask import Blueprint, current_app, jsonify, request
 
 from _5etools_mgr.brew import available_map, brew_sync, installed_set, resolve
-from _5etools_mgr.install import apply_brew_changes, do_install, do_uninstall, write_index
+from _5etools_mgr.install import apply_brew_changes, do_install, do_uninstall, reapply_installed, write_index
 from _5etools_mgr.output import DieError
 from _5etools_mgr.system import fix_perms, rebuild_sw
 from _5etools_mgr.web import jobs
@@ -141,3 +141,20 @@ def _job_apply(cfg, con, install, uninstall, rebuild=True):
     brew_sync(cfg, con, pull_repos=False)
     return apply_brew_changes(cfg, con, to_install=install,
                               to_uninstall=uninstall, rebuild=rebuild)
+
+
+@bp.post("/brew/reapply")
+def brew_reapply():
+    """Re-copy every installed brew from the homebrew clone with the current rewrite rules.
+    Heals deployed files after a rewrite-logic fix (e.g. mangled image URLs) without a full
+    update — no repo pulls, no site build. Body (all optional): {"rebuild_sw": true}."""
+    data = request.get_json(silent=True) or {}
+    cfg = current_app.config["FETOOLS_CFG"]
+    args = {"rebuild": bool(data.get("rebuild_sw", True))}
+    jid = jobs.submit(cfg, "brew/reapply", _job_reapply, args)
+    return jsonify({"job_id": jid}), 202
+
+
+def _job_reapply(cfg, con, rebuild=True):
+    brew_sync(cfg, con, pull_repos=False)
+    return {"installed": reapply_installed(cfg, con, rebuild=rebuild)}

@@ -42,6 +42,9 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--no-sw", action="store_true"); ins.add_argument("--no-deps", action="store_true")
     un = bs.add_parser("uninstall"); un.add_argument("queries", nargs="+")
     un.add_argument("--no-sw", action="store_true"); un.add_argument("--force", action="store_true")
+    rp = bs.add_parser("reapply", help="re-copy all installed brews from the clone "
+                                       "(heal deployed files after a rewrite-logic change)")
+    rp.add_argument("--no-sw", action="store_true")
 
     sub.add_parser("rebuild-sw", help="rebuild the production service worker")
     sub.add_parser("wire", help="(re)apply nginx config + PATH symlink + ownership")
