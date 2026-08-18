@@ -98,7 +98,7 @@ needs `dashboard/`).
 
 ## Dashboard (`/mgr-api` + `/mgr-dash`, `src/_5etools_mgr/web/`, `dashboard/`)
 
-A browser UI that exposes **every CLI command** — `install`/`update`/`rebuild-sw`/`brew`/`status`/`config`
+A browser UI that exposes **every CLI command** — `install`/`update`/`rebuild-sw`/`wire`/`brew`/`status`/`config`
 — over a Flask API at `/mgr-api` and a Vue 3 SPA at `/mgr-dash`, both proxied by the same nginx and
 **auth-gated**. It reuses the command primitives (`do_install`, `do_uninstall`, `resolve`,
 `collect_with_deps`, `write_index`, `brew_sync`, `build_site`, `rebuild_sw`) unchanged; the two

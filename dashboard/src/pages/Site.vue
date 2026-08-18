@@ -11,7 +11,7 @@ const last = ref('')
 const pullTimeout = ref('')
 const noLimit = ref(false)
 
-async function run(kind: 'install' | 'update' | 'rebuild-sw') {
+async function run(kind: 'install' | 'update' | 'rebuild-sw' | 'wire') {
   if (busy.value) return
   busy.value = true
   last.value = kind
@@ -71,6 +71,12 @@ function onDone() {
       class="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50"
       @click="run('rebuild-sw')"
     >Rebuild service worker</button>
+    <button
+      :disabled="busy"
+      title="Re-apply nginx config (snippet + reload), the /usr/local/bin symlink, and file ownership — only needed when you override defaults in a mounted config"
+      class="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+      @click="run('wire')"
+    >Wire</button>
   </div>
   <p v-if="last && busy" class="mt-3 text-xs text-slate-500">running {{ last }}…</p>
   <JobConsole :job-id="jobId" @done="onDone" />

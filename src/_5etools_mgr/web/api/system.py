@@ -72,6 +72,21 @@ def rebuild_sw_route():
     return jsonify({"job_id": jid}), 202
 
 
+@bp.post("/wire")
+def wire_route():
+    """(Re)apply nginx config + PATH symlink + ownership (`5etools-mgr wire`). A job, not a
+    sync call, because it rewrites the nginx snippet and reloads nginx — must not overlap
+    with install/update under the job mutex."""
+    cfg = current_app.config["FETOOLS_CFG"]
+    jid = jobs.submit(cfg, "wire", _do_wire, {})
+    return jsonify({"job_id": jid}), 202
+
+
+def _do_wire(cfg, con):
+    from _5etools_mgr.commands import cmd_wire
+    cmd_wire(cfg, con, Namespace())
+
+
 # --- jobs ------------------------------------------------------------------ #
 @bp.get("/jobs")
 def list_jobs():
