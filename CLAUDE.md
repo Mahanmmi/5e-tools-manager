@@ -75,10 +75,14 @@ lives in `docker/`:
 - **Shipped nginx site** (`docker/nginx/5etools.site`) is HTTP-only, serves from
   `/var/www/5etools-src`, and already `include`s `/etc/nginx/snippets/5etools-mgr.conf`. Because
   the include is pre-baked, `configure_nginx()` sees `"nginx include already present"` and only
-  rewrites the snippet + reloads — it never edits the site file. The placeholder snippet
-  (`docker/snippet-placeholder.conf`) **includes the dashboard proxy blocks** so `/mgr-api` +
-  `/mgr-dash` are reachable on first boot, before `install` has run (nginx otherwise serves a 404
-  for the not-yet-built site).
+  rewrites the snippet + reloads — it never edits the site file. The snippet itself is the **real
+  default**, generated at image-build time **from the shipped zipapp** (zipimport against
+  `<zipapp>/site-packages`, bogus config path → pure `DEFAULTS` → `nginx_snippet(cfg)`), so the
+  image aliases (`/hb-img/`, `/hb/`, `/gh/`), `/sw.js` cache-busting, and the dashboard blocks all
+  work on first boot **and survive container recreates** — `install`/`wire` only rewrites the
+  snippet when a mounted config overrides the defaults (custom serve paths, dashboard port,
+  proxy mode, dashboard disabled). There is deliberately **no placeholder file** to keep in
+  sync; if you need the raw default snippet, regenerate it the same way the Dockerfile does.
 - **Mounts** (`docker-compose.yml`): named volumes for `5etools-src` (`/var/www/5etools-src`),
   `5etools-hb` (`/var/www/5etools-hb`), and `5etools-state` (`/var/lib/5etools-mgr`) so repos +
   state survive recreate and are **not re-cloned**; a read-only bind-mount lands host
@@ -140,7 +144,8 @@ all ship inside the zipapp, so `serve` needs no extra files on the host.
 - **nginx.** `system.nginx_snippet` emits the `/mgr-api/` + `/mgr-dash/` proxy blocks when
   `[dashboard].enabled` — `/mgr-api/` carries `proxy_buffering off` + 3600s timeouts (required for SSE),
   and `proxy_pass` has no trailing slash so the prefix reaches Flask's `/mgr-api` blueprint unchanged.
-  The shipped placeholder snippet pre-includes those blocks so the dashboard works before `install`.
+  The Docker image bakes the full default snippet at build time (see Docker section), so the
+  dashboard works before `install` — no placeholder involved.
 
 ## Runtime stack & why
 

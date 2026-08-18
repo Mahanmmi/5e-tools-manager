@@ -90,9 +90,18 @@ RUN rm -f /etc/nginx/sites-enabled/default
 COPY docker/nginx/5etools.site /etc/nginx/sites-available/5etools
 RUN ln -sf /etc/nginx/sites-available/5etools /etc/nginx/sites-enabled/5etools \
  && mkdir -p /etc/nginx/snippets
-# Placeholder snippet: ships with the dashboard proxy blocks so /mgr-api + /mgr-dash are
-# reachable on first boot (before `install` rewrites the full snippet).
-COPY docker/snippet-placeholder.conf /etc/nginx/snippets/5etools-mgr.conf
+# Default nginx snippet: generated at build time FROM THE SHIPPED ZIPAPP (zipimport against
+# <zipapp>/site-packages, with a bogus config path so load_config yields pure DEFAULTS) — the
+# baked file is, by construction, exactly what configure_nginx() writes for the default
+# config. The image aliases (/hb-img/, /hb/, /gh/), /sw.js cache-busting, and the dashboard
+# blocks therefore all work on FIRST boot and survive container recreates; `install`/`wire`
+# only needs to rewrite the snippet when a mounted config overrides the defaults (custom
+# serve paths, dashboard port, proxy mode, dashboard disabled).
+RUN python3 -c "import sys; sys.path.insert(0, '/opt/5etools-mgr/bin/5etools-mgr/site-packages'); \
+    from _5etools_mgr.config import load_config; \
+    from _5etools_mgr.system import nginx_snippet; \
+    cfg, _ = load_config('/nonexistent'); \
+    open('/etc/nginx/snippets/5etools-mgr.conf', 'w').write(nginx_snippet(cfg))"
 
 # systemctl shim: the manager calls `systemctl reload nginx`, but there is no systemd as
 # PID 1 in this image. /usr/local/bin precedes /usr/bin on PATH, so this shadows the real
