@@ -14,4 +14,4 @@ Everything is driven by a TOML config so the same tool works on any host. See
 `config.example.toml`. Run `5etools-mgr config` to see the resolved configuration.
 """
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
