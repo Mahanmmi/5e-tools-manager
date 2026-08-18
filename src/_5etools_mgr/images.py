@@ -6,8 +6,14 @@ import re
 # Image URL rewriting
 # --------------------------------------------------------------------------- #
 RAW = "https://raw.githubusercontent.com/"
-RX_IMG = re.compile(r"https://raw\.githubusercontent\.com/TheGiddyLimit/homebrew-img/[^/]+/")
-RX_MAIN = re.compile(r"https://raw\.githubusercontent\.com/TheGiddyLimit/homebrew/[^/]+/")
+# GitHub raw URLs normally put the branch straight after the repo
+# (.../homebrew-img/main/img/...), but the copy-friendly form GitHub now emits spells the
+# ref out (.../homebrew-img/refs/heads/main/img/...). Consume the explicit ref prefix when
+# present — otherwise "[^/]+" eats "refs/" as the branch and the rewrite leaves a bogus
+# "heads/<branch>/" prefix in the local path (404s).
+_REF = r"(?:refs/heads/)?"
+RX_IMG = re.compile(rf"https://raw\.githubusercontent\.com/TheGiddyLimit/homebrew-img/{_REF}[^/]+/")
+RX_MAIN = re.compile(rf"https://raw\.githubusercontent\.com/TheGiddyLimit/homebrew/{_REF}[^/]+/")
 RX_RAW = re.compile(r"https://raw\.githubusercontent\.com/")
 
 
